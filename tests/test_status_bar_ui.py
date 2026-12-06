@@ -2099,6 +2099,8 @@ class ModelColorsUITests(StatusBarTestCase):
                 self.assertIsNotNone(view)
                 self.assertIsNone(view.wasm_error)
                 self.assertIn(expected_hex, view.current_program)
+                self.assertIn("roll ", view.current_program)
+                self.assertNotIn("pulse", view.current_program)
 
             controller.last_snapshot = make_snapshot(
                 statuses=(
@@ -2112,6 +2114,7 @@ class ModelColorsUITests(StatusBarTestCase):
             self.assertIn("#D97757", multi_view.current_program)
             self.assertIn("#3186FF", multi_view.current_program)
             self.assertIn("roll ", multi_view.current_program)
+            self.assertNotIn("pulse", multi_view.current_program)
 
     def test_animations_tab_model_color_controls_save_and_reject_invalid(self):
         tabs = self.target.settings_fields["tabs"]

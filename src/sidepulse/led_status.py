@@ -16,8 +16,6 @@ from .device_writer import (
     write_led_program,
 )
 from .model_colors import (
-    DEFAULT_FALLBACK_PALETTE,
-    DEFAULT_MODEL_CYCLE_SECONDS,
     FALLBACK_MODEL_FAMILY_ID,
     working_model_program,
 )
@@ -232,17 +230,6 @@ def program_for_agent_snapshot(
         len(families) == 1 and families[0].family_id == FALLBACK_MODEL_FAMILY_ID
     ):
         if animation.style not in {"default", "cyan-roll"}:
-            return program_for_agent_mode(
-                mode,
-                led_count=led_count,
-                brightness=brightness,
-                animation_style=animation.style,
-                custom_program=animation.custom_program,
-            )
-        if (
-            settings.model_colors.fallback == DEFAULT_FALLBACK_PALETTE
-            and abs(settings.model_colors.cycle_seconds - DEFAULT_MODEL_CYCLE_SECONDS) < 1e-6
-        ):
             return program_for_agent_mode(
                 mode,
                 led_count=led_count,
