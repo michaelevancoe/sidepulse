@@ -18,7 +18,7 @@ import pytest
 from sidepulse.antigravity_hook import normalize_payload as normalize_antigravity_payload
 from sidepulse.battery import BatterySnapshot
 from sidepulse.collector import AgentMonitor, SourceSpec
-from sidepulse.device_writer import DeviceCandidate, validate_led_text
+from sidepulse.device_writer import DeviceCandidate, MAX_LED_BYTES, MAX_LED_LINES, validate_led_text
 from sidepulse.herdr import _agent_report as herdr_agent_report
 from sidepulse.hook import hook_log_main
 from sidepulse.led_status import (
@@ -44,7 +44,10 @@ from sidepulse.program_status import ProgramState, phone_update
 from sidepulse.program_transport import ProgramServer
 from sidepulse.service import SidePulseService
 from sidepulse.settings import (
+    AGENT_ANIMATION_PROFILE_CYAN,
     AGENT_ANIMATION_PROFILE_EMBER,
+    AGENT_ANIMATION_PROFILE_NEON,
+    AGENT_ANIMATION_PROFILE_PURPLE,
     AgentMonitorSettings,
     DarkHours,
     LED_DISPLAY_BATTERY,
@@ -227,6 +230,10 @@ def test_model_colors_settings_round_trip_and_editor_validation(tmp_path):
         )
 
 
+def _rgb_l1(a: tuple[int, int, int], b: tuple[int, int, int]) -> int:
+    return sum(abs(ca - cb) for ca, cb in zip(a, b))
+
+
 @pytest.mark.parametrize("led_count", [8, 2])
 @pytest.mark.parametrize(
     ("model", "expected_palette"),
@@ -248,7 +255,13 @@ def test_single_working_model_generates_valid_leds_for_pro_dot_and_wasm(led_coun
         settings=settings,
         led_count=led_count,
     )
+    assert len(program.encode("utf-8")) <= MAX_LED_BYTES
+    assert len(program.splitlines()) <= MAX_LED_LINES
     validate_led_text(program)
+    assert "roll " in program
+    assert "pulse" not in program
+    assert program.splitlines()[-1].strip() == "repeat"
+
     scaled = program_for_agent_snapshot(
         AgentMode.TOOL_RUNNING,
         statuses,
@@ -256,23 +269,109 @@ def test_single_working_model_generates_valid_leds_for_pro_dot_and_wasm(led_coun
         led_count=led_count,
         brightness=128,
     )
+    assert len(scaled.encode("utf-8")) <= MAX_LED_BYTES
+    assert len(scaled.splitlines()) <= MAX_LED_LINES
     validate_led_text(scaled)
+    assert scaled.startswith("brightness 128\n")
+    assert "roll " in scaled
+    assert "pulse" not in scaled
+
     for color in expected_palette:
         assert color in program
 
     controller = _wasm_controller(led_count)
     parsed = controller.parse(program, 0)
     assert parsed.ok, parsed
-    sampled = [controller.step(ms) for ms in range(0, 2200, 40)]
-    non_black = [rgb for frame in sampled for rgb in frame if max(rgb) > 0]
+    sampled = {ms: controller.step(ms) for ms in range(0, 2101, 10)}
+    frames = list(sampled.values())
+    non_black = [rgb for frame in frames for rgb in frame if max(rgb) > 0]
     assert non_black
-    # Verify every expected palette color lights up cleanly during a single pass.
+
+    # Verify every expected palette color lights up cleanly and actually travels across LED positions.
     for hex_color in expected_palette:
         target = _hex_to_rgb(hex_color)
+        for led_idx in range(led_count):
+            assert any(
+                _rgb_l1(frame[led_idx], target) <= 12 for frame in frames
+            ), f"{hex_color} did not travel across LED {led_idx} ({led_count}-LED) for {model}"
+
+    if len(expected_palette) == 1:
+        cyan = _hex_to_rgb(expected_palette[0])
+        # Unknown-model cyan fallback must be a traveling lit segment (cyan and off), not fixed all-cyan.
+        if led_count == 2:
+            assert "#00E5FF #000000" in program
+            assert _rgb_l1(sampled[0][0], cyan) <= 12
+            assert _rgb_l1(sampled[0][1], (0, 0, 0)) <= 12
+            assert any(
+                _rgb_l1(sampled[ms][0], (0, 0, 0)) <= 12 and _rgb_l1(sampled[ms][1], cyan) <= 12
+                for ms in range(980, 1061, 10)
+            )
+        else:
+            for ms, frame in sampled.items():
+                has_lit = any(_rgb_l1(rgb, cyan) <= 12 for rgb in frame)
+                has_off = any(rgb == (0, 0, 0) for rgb in frame)
+                assert has_lit and has_off, f"Expected cyan+off segment at {ms}ms, got {frame}"
+                for rgb in frame:
+                    if max(rgb) > 8:
+                        assert rgb[0] == 0 and rgb[2] >= rgb[1], f"Unexpected non-cyan color at {ms}ms: {rgb}"
+            for led_idx in range(led_count):
+                assert any(frame[led_idx] == (0, 0, 0) for frame in frames)
+    elif led_count == 2 and len(expected_palette) == 2:
+        c0, c1 = (_hex_to_rgb(expected_palette[0]), _hex_to_rgb(expected_palette[1]))
+        assert _rgb_l1(sampled[0][0], c0) <= 12
+        assert _rgb_l1(sampled[0][1], c1) <= 12
         assert any(
-            sum(abs(a - b) for a, b in zip(rgb, target)) <= 12
-            for rgb in non_black
-        ), f"{hex_color} did not appear in {led_count}-LED pass for {model}"
+            _rgb_l1(sampled[ms][0], c1) <= 12 and _rgb_l1(sampled[ms][1], c0) <= 12
+            for ms in range(980, 1061, 10)
+        )
+
+
+def test_notch_renderer_shows_visible_motion_for_all_builtin_families_and_fallback():
+    try:
+        from sidepulse.virtual_device import LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
+    except Exception as exc:  # pragma: no cover - non-macOS
+        pytest.skip(str(exc))
+
+    controller = _wasm_controller(8)
+    settings = AgentMonitorSettings()
+    for model in ("grok-4.6", "claude-opus-4-6", "gemini-2.5-pro", "gpt-5.4", None):
+        program = program_for_agent_snapshot(
+            AgentMode.WORKING,
+            (_status(mode=AgentMode.WORKING, model=model),),
+            settings=settings,
+            led_count=8,
+        )
+        parsed = controller.parse(program, 0)
+        assert parsed.ok, (model, parsed)
+
+        def render_notch(ms: int) -> list[tuple[float, float, float, float]]:
+            pixels = controller.step(ms)
+            rgba = [
+                (r / 255.0, g / 255.0, b / 255.0, max(r, g, b) / 255.0)
+                for r, g, b in pixels[:8]
+            ]
+            out = []
+            for idx in range(8):
+                blended = blended_led_color_at_x(rgba, (idx + 0.5) * 10.0, 10.0)
+                out.append(tone_mapped_led_color(*blended, boost=LED_CORE_BOOST, alpha_scale=0.92))
+            return out
+
+        early = render_notch(20)
+        mid = render_notch(1020)
+        # Spatial contrast across the 8 Notch LEDs (even for white/silver Grok & GPT).
+        for sample in (early, mid):
+            channel_spread = max(
+                max(led[ch] for led in sample) - min(led[ch] for led in sample)
+                for ch in range(4)
+            )
+            assert channel_spread > 0.15, f"Notch rendered flat for {model}: {sample}"
+        # Visible travel between t=20ms and t=1020ms.
+        motion_delta = max(
+            abs(a[ch] - b[ch])
+            for a, b in zip(early, mid)
+            for ch in range(4)
+        )
+        assert motion_delta > 0.25, f"Notch showed insufficient motion for {model}: {early} vs {mid}"
 
 
 @pytest.mark.parametrize("led_count", [8, 2])
@@ -290,7 +389,11 @@ def test_multiple_working_models_play_sequential_passes_and_repeat_without_mixin
         settings=settings,
         led_count=led_count,
     )
+    assert len(program.encode("utf-8")) <= MAX_LED_BYTES
+    assert len(program.splitlines()) <= MAX_LED_LINES
     validate_led_text(program)
+    assert "roll " in program
+    assert "pulse" not in program
 
     controller = _wasm_controller(led_count)
     parsed = controller.parse(program, 0)
@@ -310,9 +413,6 @@ def test_multiple_working_models_play_sequential_passes_and_repeat_without_mixin
     frames = {ms: controller.step(ms) for ms in range(0, 6001, 20)}
     for boundary in (2160, 4160):
         assert all(max(rgb) == 0 for rgb in frames[boundary])
-    if led_count == 2:
-        assert all(max(rgb) == 0 for rgb in frames[2000])
-        assert all(max(rgb) == 0 for rgb in frames[4000])
 
     # Every individual frame must belong to a single model palette (no color mixing).
     for ms, frame in frames.items():
@@ -333,16 +433,28 @@ def test_multiple_working_models_play_sequential_passes_and_repeat_without_mixin
             if (name := _dominant_color_name(rgb, all_refs)) is not None
         }
 
-    # On 8 LEDs, off 160ms cosine closes pass 1 cleanly at t=2160 before pass 2 opens; same at t=4160.
+    # On both 8 and 2 LEDs, off 160ms cosine closes pass 1 cleanly at t=2160 before pass 2 opens; same at t=4160.
     pass1 = seen_in_window(160, 2000)
     pass2 = seen_in_window(2160, 4000)
     pass3 = seen_in_window(4160, 6000)
 
     assert pass1 and pass1 <= set(claude_refs), f"Expected only Claude in pass 1, got {pass1}"
-    assert "claude" in pass1
+    assert set(claude_refs) <= pass1
     assert pass2 and pass2 <= set(gemini_refs), f"Expected only Gemini in pass 2, got {pass2}"
     assert set(gemini_refs) <= pass2, f"Expected all 4 Gemini colors on {led_count} LEDs, got {pass2}"
     assert pass3 and pass3 <= set(claude_refs), f"Expected repeat back to Claude in pass 3, got {pass3}"
+
+    # Verify each turn actually scrolls colors across LEDs (not fixed-position color brightness pulses).
+    check_leds = (0, 4) if led_count == 8 else (0, 1)
+    for led_idx in check_leds:
+        for cname, crgb in claude_refs.items():
+            assert any(
+                _rgb_l1(frames[ms][led_idx], crgb) <= 15 for ms in range(320, 2001, 20)
+            ), f"{cname} did not travel across LED {led_idx} during Pass 1 ({led_count} LEDs)"
+        for gname, grgb in gemini_refs.items():
+            assert any(
+                _rgb_l1(frames[ms][led_idx], grgb) <= 15 for ms in range(2320, 4001, 20)
+            ), f"{gname} did not travel across LED {led_idx} during Pass 2 ({led_count} LEDs)"
 
 
 def test_configurable_cycle_length_scales_pass_duration():
@@ -394,7 +506,10 @@ def test_configurable_cycle_length_scales_pass_duration():
 
 
 @pytest.mark.parametrize("led_count", [8, 2])
-def test_many_working_families_stay_within_hardware_limits(led_count):
+@pytest.mark.parametrize("family_count", [2, 4, 5, 6, 10])
+@pytest.mark.parametrize("cycle_seconds", [0.5, 2.0, 30.0])
+@pytest.mark.parametrize("brightness", [255, 128])
+def test_many_working_families_stay_within_hardware_limits(led_count, family_count, cycle_seconds, brightness):
     many = tuple(
         ModelColorFamily(
             family_id=f"model-{idx}",
@@ -402,12 +517,85 @@ def test_many_working_families_stay_within_hardware_limits(led_count):
             matches=(f"model-{idx}",),
             palette=(f"#{(idx * 29) % 256:02X}80FF", "#FFFFFF"),
         )
-        for idx in range(10)
+        for idx in range(family_count)
     )
-    program = working_model_program(many, led_count=led_count, cycle_seconds=2.0, brightness=128)
+    program = working_model_program(
+        many,
+        led_count=led_count,
+        cycle_seconds=cycle_seconds,
+        brightness=brightness,
+    )
+    assert len(program.encode("utf-8")) <= MAX_LED_BYTES
+    assert len(program.splitlines()) <= MAX_LED_LINES
+    assert "roll " in program
+    assert "pulse" not in program
     validate_led_text(program)
     controller = _wasm_controller(led_count)
     assert controller.parse(program, 0).ok
+
+
+@pytest.mark.parametrize("led_count", [8, 2])
+def test_all_builtin_families_plus_fallback_fit_with_brightness(led_count):
+    all_five = (*default_model_color_families(), ModelColorSettings().fallback_family())
+    program = working_model_program(all_five, led_count=led_count, cycle_seconds=2.0, brightness=128)
+    assert len(program.encode("utf-8")) <= MAX_LED_BYTES
+    assert len(program.splitlines()) <= MAX_LED_LINES
+    validate_led_text(program)
+    assert "roll " in program
+    assert "pulse" not in program
+    for family in all_five:
+        assert family.palette[0] in program
+    controller = _wasm_controller(led_count)
+    assert controller.parse(program, 0).ok
+
+
+@pytest.mark.parametrize("led_count", [8, 2])
+def test_builtin_profile_working_animations_and_custom_working_unchanged(led_count):
+    for anim_id in ("cyan-roll", "neon-roll", "ember-tide", "purple-tide"):
+        raw = builtin_animation_program(anim_id, led_count)
+        assert "pulse" in raw
+        assert "roll " not in raw
+        mode_prog = program_for_agent_mode(
+            AgentMode.WORKING,
+            led_count=led_count,
+            animation_style=anim_id,
+        )
+        assert mode_prog == raw
+
+    claude = _status(agent_id="c", mode=AgentMode.WORKING, model="claude-opus-4-6")
+    unknown = _status(agent_id="u", mode=AgentMode.WORKING, model=None)
+    for profile_id, expected_anim in (
+        (AGENT_ANIMATION_PROFILE_CYAN, "cyan-roll"),
+        (AGENT_ANIMATION_PROFILE_NEON, "neon-roll"),
+        (AGENT_ANIMATION_PROFILE_EMBER, "ember-tide"),
+        (AGENT_ANIMATION_PROFILE_PURPLE, "purple-tide"),
+    ):
+        base = AgentMonitorSettings().with_applied_agent_animation_profile(profile_id)
+        expected = builtin_animation_program(expected_anim, led_count)
+        disabled = base.with_model_colors_enabled(False)
+        assert (
+            program_for_agent_snapshot(AgentMode.WORKING, (claude,), settings=disabled, led_count=led_count)
+            == expected
+        )
+        assert (
+            program_for_agent_snapshot(AgentMode.WORKING, (unknown,), settings=disabled, led_count=led_count)
+            == expected
+        )
+        if profile_id != AGENT_ANIMATION_PROFILE_CYAN:
+            assert (
+                program_for_agent_snapshot(AgentMode.WORKING, (unknown,), settings=base, led_count=led_count)
+                == expected
+            )
+
+    custom_settings = AgentMonitorSettings().with_agent_animation(
+        AgentMode.WORKING,
+        style="custom",
+        custom_program="#FF00AA 1s pulse\nrepeat",
+    )
+    assert (
+        program_for_agent_snapshot(AgentMode.WORKING, (unknown,), settings=custom_settings, led_count=led_count)
+        == "#FF00AA 1s pulse\nrepeat"
+    )
 
 
 def test_working_sequence_order_is_stable_and_daemon_does_not_rewrite_unchanged(tmp_path):

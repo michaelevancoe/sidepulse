@@ -520,31 +520,38 @@ def model_from_antigravity_transcript(transcript_path: object) -> str | None:
     return None
 
 
-def _eight_led_palette_slots(palette: Sequence[str]) -> list[str]:
+def _eight_led_roll_palette(palette: Sequence[str], *, max_slots: int = 8) -> list[str]:
     colors = [color for color in palette if color] or list(DEFAULT_FALLBACK_PALETTE)
-    if len(colors) == 1:
-        return [colors[0]] * 8
+    slot_limit = max(2, min(8, int(max_slots)))
+    if len(set(colors)) == 1:
+        return [colors[0]] * min(3, slot_limit)
     if len(colors) == 2:
-        c0, c1 = colors
-        return [c0, c0, c0, c1, c1, c0, c0, c0]
-    return [colors[(index * len(colors)) // 8] for index in range(8)]
-
-
-def _eight_led_roll_wave(palette: Sequence[str]) -> list[str]:
-    colors = [color for color in palette if color] or list(DEFAULT_FALLBACK_PALETTE)
-    if len(colors) == 1:
-        return [colors[0]] * 3
-    if len(colors) == 2:
-        return [colors[0], colors[0], colors[1], colors[1]]
+        if slot_limit >= 4:
+            return [colors[0], colors[0], colors[1], colors[1]]
+        return [colors[0], colors[1]]
     if len(colors) == 3:
-        return [colors[0], colors[1], colors[2], colors[0]]
-    return list(colors[:6])
+        if slot_limit >= 6:
+            return [colors[0], colors[0], colors[1], colors[1], colors[2], colors[2]]
+        if slot_limit >= 3:
+            return [colors[0], colors[1], colors[2]]
+        return [colors[0], colors[1]]
+    if len(colors) == 4:
+        if slot_limit >= 8:
+            return [colors[0], colors[0], colors[1], colors[1], colors[2], colors[2], colors[3], colors[3]]
+        if slot_limit >= 4:
+            return [colors[0], colors[1], colors[2], colors[3]]
+        return list(colors[:slot_limit])
+    if slot_limit >= 8:
+        if len(colors) <= 8:
+            return [colors[(index * len(colors)) // 8] for index in range(8)]
+        return list(colors[:8])
+    return list(colors[:slot_limit])
 
 
-def _two_led_beats(palette: Sequence[str]) -> list[tuple[str, str]]:
-    colors = list((palette or DEFAULT_FALLBACK_PALETTE)[:8])
-    if len(colors) == 1:
-        return [(colors[0], colors[0])]
+def _two_led_pairs(palette: Sequence[str]) -> list[tuple[str, str]]:
+    colors = [color for color in palette if color][:8] or list(DEFAULT_FALLBACK_PALETTE)
+    if len(set(colors)) == 1:
+        return [(colors[0], "#000000")]
     if len(colors) == 2:
         return [(colors[0], colors[1])]
     return [
@@ -554,20 +561,18 @@ def _two_led_beats(palette: Sequence[str]) -> list[tuple[str, str]]:
 
 
 def _single_family_eight_led_body(palette: Sequence[str], cycle_ms: int) -> str:
-    slots = _eight_led_palette_slots(palette)
-    off_ms = max(60, min(320, round(cycle_ms * 0.16)))
-    wave_ms = max(200, cycle_ms - off_ms)
-    stagger_ms = max(25, round(wave_ms * 0.467 / 7))
-    pulse_ms = max(120, wave_ms - 7 * stagger_ms)
-    segments = [
-        f"{index}:{slots[index]} {pulse_ms}ms pulse" + (f" {index * stagger_ms}ms" if index else "")
-        for index in range(8)
-    ]
-    return "\n".join([f"off {off_ms}ms cosine", ";".join(segments), "repeat"])
+    slots = _eight_led_roll_palette(palette, max_slots=8)
+    return "\n".join(
+        [
+            " ".join(slots),
+            f"roll {cycle_ms}ms linear",
+            "repeat",
+        ]
+    )
 
 
 def _multi_family_eight_led_body(families: Sequence[ModelColorFamily], cycle_ms: int) -> str:
-    def render(items: Sequence[ModelColorFamily], *, include_off: bool, max_wave: int) -> str:
+    def render(items: Sequence[ModelColorFamily], *, include_off: bool, max_slots: int) -> str:
         lines: list[str] = []
         if include_off:
             off_ms = max(50, min(160, round(cycle_ms * 0.08)))
@@ -575,13 +580,15 @@ def _multi_family_eight_led_body(families: Sequence[ModelColorFamily], cycle_ms:
             roll_ms = max(200, cycle_ms - off_ms - fade_ms)
         else:
             off_ms = 0
-            fade_ms = max(60, min(200, round(cycle_ms * 0.10)))
-            roll_ms = max(200, cycle_ms - fade_ms)
+            fade_ms = 0
+            roll_ms = max(200, cycle_ms)
         for family in items:
-            wave = _eight_led_roll_wave(family.palette)[:max_wave]
+            slots = _eight_led_roll_palette(family.palette, max_slots=max_slots)
             if include_off:
                 lines.append(f"off {off_ms}ms cosine")
-            lines.append(f"{' '.join(wave)} {fade_ms}ms cosine")
+                lines.append(f"{' '.join(slots)} {fade_ms}ms cosine")
+            else:
+                lines.append(" ".join(slots))
             lines.append(f"roll {roll_ms}ms linear")
         lines.append("repeat")
         return "\n".join(lines)
@@ -590,57 +597,94 @@ def _multi_family_eight_led_body(families: Sequence[ModelColorFamily], cycle_ms:
     max_body_bytes = MAX_LED_BYTES - 16
     max_body_lines = MAX_LED_LINES - 1
 
-    for include_off, max_wave in ((True, 6), (False, 6), (False, 2)):
-        for limit in range(len(families), 0, -1):
-            candidate = render(families[:limit], include_off=include_off, max_wave=max_wave)
+    for limit in range(len(families), 0, -1):
+        for include_off, max_slots in (
+            (True, 8),
+            (True, 4),
+            (True, 2),
+            (False, 8),
+            (False, 4),
+            (False, 2),
+        ):
+            candidate = render(families[:limit], include_off=include_off, max_slots=max_slots)
             if (
                 len(candidate.encode("utf-8")) <= max_body_bytes
                 and len(candidate.splitlines()) <= max_body_lines
             ):
                 return candidate
-    return render(families[:1], include_off=False, max_wave=2)
+    return render(families[:1], include_off=False, max_slots=2)
 
 
-def _two_led_body(families: Sequence[ModelColorFamily], cycle_ms: int) -> str:
+def _single_family_two_led_body(palette: Sequence[str], cycle_ms: int) -> str:
+    pairs = _two_led_pairs(palette)
+    roll_ms = max(80, cycle_ms // len(pairs))
+    lines: list[str] = []
+    for left, right in pairs:
+        lines.append(f"{left} {right}")
+        lines.append(f"roll {roll_ms}ms linear")
+    lines.append("repeat")
+    return "\n".join(lines)
+
+
+def _multi_family_two_led_body(families: Sequence[ModelColorFamily], cycle_ms: int) -> str:
     def render(
         items: Sequence[ModelColorFamily],
         *,
-        per_family_off: bool,
-        max_beats: int,
+        include_off: bool,
+        max_pairs: int,
     ) -> str:
         lines: list[str] = []
-        off_ms = max(50, min(180, round(cycle_ms * 0.08)))
-        if not per_family_off:
-            lines.append(f"off {off_ms}ms cosine")
+        if include_off:
+            off_ms = max(50, min(160, round(cycle_ms * 0.08)))
+            fade_ms = max(50, min(160, round(cycle_ms * 0.08)))
+            switch_ms = 20
+        else:
+            off_ms = 0
+            fade_ms = 0
+            switch_ms = 0
         for family in items:
-            beats = _two_led_beats(family.palette)[:max_beats]
-            if per_family_off:
+            pairs = _two_led_pairs(family.palette)[:max_pairs]
+            if include_off:
                 lines.append(f"off {off_ms}ms cosine")
-                available_ms = max(120, cycle_ms - off_ms)
-            else:
-                available_ms = max(120, cycle_ms - (off_ms if len(items) == 1 else 0))
-            beat_ms = max(80, available_ms // len(beats))
-            stagger_ms = max(20, round(beat_ms * 0.28))
-            pulse_ms = max(60, beat_ms - stagger_ms)
-            for left, right in beats:
-                lines.append(
-                    f"0:{left} {pulse_ms}ms pulse;1:{right} {pulse_ms}ms pulse {stagger_ms}ms"
+                total_roll_ms = max(
+                    80 * len(pairs),
+                    cycle_ms - off_ms - fade_ms - switch_ms * (len(pairs) - 1),
                 )
+                base_roll = total_roll_ms // len(pairs)
+                remainder = total_roll_ms - base_roll * len(pairs)
+                for idx, (left, right) in enumerate(pairs):
+                    if idx == 0:
+                        lines.append(f"{left} {right} {fade_ms}ms cosine")
+                    else:
+                        lines.append(f"{left} {right} {switch_ms}ms none")
+                    pair_roll = base_roll + (remainder if idx == 0 else 0)
+                    lines.append(f"roll {pair_roll}ms linear")
+            else:
+                roll_ms = max(80, cycle_ms // len(pairs))
+                for left, right in pairs:
+                    lines.append(f"{left} {right}")
+                    lines.append(f"roll {roll_ms}ms linear")
         lines.append("repeat")
         return "\n".join(lines)
 
     max_body_bytes = MAX_LED_BYTES - 16
     max_body_lines = MAX_LED_LINES - 1
 
-    for per_family_off, max_beats in ((True, 4), (False, 4), (False, 2), (False, 1)):
-        for limit in range(len(families), 0, -1):
-            candidate = render(families[:limit], per_family_off=per_family_off, max_beats=max_beats)
+    for limit in range(len(families), 0, -1):
+        for include_off, max_pairs in (
+            (True, 4),
+            (True, 2),
+            (True, 1),
+            (False, 2),
+            (False, 1),
+        ):
+            candidate = render(families[:limit], include_off=include_off, max_pairs=max_pairs)
             if (
                 len(candidate.encode("utf-8")) <= max_body_bytes
                 and len(candidate.splitlines()) <= max_body_lines
             ):
                 return candidate
-    return render(families[:1], per_family_off=False, max_beats=1)
+    return render(families[:1], include_off=False, max_pairs=1)
 
 
 def working_model_program(
@@ -680,7 +724,10 @@ def working_model_program(
         )
 
     if count == 2:
-        body = _two_led_body(unique_families, cycle_ms)
+        if len(unique_families) == 1:
+            body = _single_family_two_led_body(unique_families[0].palette, cycle_ms)
+        else:
+            body = _multi_family_two_led_body(unique_families, cycle_ms)
     elif len(unique_families) == 1:
         body = _single_family_eight_led_body(unique_families[0].palette, cycle_ms)
     else:
