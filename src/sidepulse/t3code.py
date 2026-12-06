@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator, Mapping
 
+from .model_colors import clean_model_identifier, extract_model_from_payload
 from .models import provider_label
 from .origin import t3_data_dir, t3_environment_id, t3_link_for_thread
 from .program_adapter import clean_text, provider_report, question_text
@@ -62,6 +63,7 @@ class ProviderEvent:
     message_question: bool = False
     question: str | None = None
     acp_request: bool = False
+    model: str | None = None
 
     @property
     def ends_wait(self) -> bool:
@@ -118,6 +120,7 @@ def parse_event(line: bytes, thread_from_file: str | None = None) -> ProviderEve
                       if (value := string(data.get(key))) and value != thread), None)
     config = object_dict(payload.get("config"))
     cwd = clean_cwd(config.get("cwd")) if name in {"session.configured", "thread.configured"} else None
+    model = extract_model_from_payload(payload) or extract_model_from_payload(raw)
     tool_type = (string(payload.get("itemType")) or "").lower()
     tool = None
     if name in {"item.started", "task.started"} and (
@@ -132,12 +135,13 @@ def parse_event(line: bytes, thread_from_file: str | None = None) -> ProviderEve
     if kind and payload.get("kind") == "user-input":
         kind = "question"
     request_id = request_key(event.get("requestId")) or request_key(payload.get("requestId"))
-    if state or native_id or cwd or tool:
+    if state or native_id or cwd or tool or model:
         return ProviderEvent(
             provider, thread, date_ms, name, native_id, cwd, kind, state, tool, request_id,
             message_question=bool(request_id and name == "user-input.requested"
                                   and payload.get("responseMode") == "message"),
             question=question_text(payload) if name == "user-input.requested" else None,
+            model=model,
         )
     return None
 
@@ -177,6 +181,7 @@ def acp_request_event(frame: dict, thread: str | None, date: int) -> ProviderEve
     payload = object_dict(frame.get("payload"))
     method = string(payload.get("method"))
     status = string(payload.get("status"))
+    model = extract_model_from_payload(payload)
     event_date = _parse_iso_ms(frame.get("createdAt")) or date
     name, state = None, None
     if method == "session/prompt":
@@ -194,13 +199,18 @@ def acp_request_event(frame: dict, thread: str | None, date: int) -> ProviderEve
     elif method in {"initialize", "session/new", "session/load", "session/resume"} and status == "started":
         return ProviderEvent(
             provider, thread_id, event_date, "session.started", None, None, None, None, None, None,
-            native=True, acp_request=True,
+            native=True, acp_request=True, model=model,
         )
     if not name or not state:
+        if model is not None:
+            return ProviderEvent(
+                provider, thread_id, event_date, method or "session.model", None, None, None, None, None, None,
+                native=True, acp_request=True, model=model,
+            )
         return None
     return ProviderEvent(
         provider, thread_id, event_date, name, None, None, None, state, None, None,
-        native=True, acp_request=True,
+        native=True, acp_request=True, model=model,
     )
 
 
@@ -229,6 +239,11 @@ def codex_native_event(packet: dict, direction: object, thread: str, date: int) 
     native_id = string(params.get("threadId")) or string(native_thread.get("id"))
     cwd = clean_cwd(native_thread.get("cwd")) or clean_cwd(params.get("cwd"))
     title = string(native_thread.get("name"))
+    model = (
+        clean_model_identifier(params.get("model"))
+        or clean_model_identifier(native_thread.get("model"))
+        or clean_model_identifier(object_dict(params.get("turn")).get("model"))
+    )
     if method == "thread/name/updated":
         title = string(params.get("threadName"))
     name, state, kind, tool, wait = "thread.configured", None, None, None, None
@@ -270,9 +285,9 @@ def codex_native_event(packet: dict, direction: object, thread: str, date: int) 
             name, state = "runtime.error", "error"
         elif method != "thread/started" and native_id is None:
             return None
-    if state or native_id or cwd or title:
+    if state or native_id or cwd or title or model:
         return ProviderEvent("codex", thread, date, name, native_id, cwd, kind, state, tool, wait,
-                             native=True, title=title, question=question)
+                             native=True, title=title, question=question, model=model)
     return None
 
 
@@ -281,20 +296,26 @@ def claude_native_event(packet: dict, direction: object, thread: str, date: int)
     native_id = string(packet.get("session_id"))
     cwd = None
     title = None
+    model = None
     name, state, tool, kind, request_id = "thread.configured", None, None, None, None
     question = None
     if direction == "outgoing" and message_type == "query.open":
-        cwd = clean_cwd(object_dict(packet.get("options")).get("cwd"))
+        options = object_dict(packet.get("options"))
+        cwd = clean_cwd(options.get("cwd"))
+        model = clean_model_identifier(options.get("model"))
     elif direction == "outgoing" and message_type == "prompt.offer":
         name, state = "turn.started", "working"
     elif direction == "incoming" and message_type == "system":
         subtype = packet.get("subtype")
         if subtype == "init":
             cwd = clean_cwd(packet.get("cwd"))
+            model = clean_model_identifier(packet.get("model"))
         elif subtype == "session_title_changed":
             title = string(packet.get("title"))
     elif direction == "incoming" and message_type == "assistant":
-        content = object_dict(packet.get("message")).get("content")
+        message = object_dict(packet.get("message"))
+        model = clean_model_identifier(message.get("model"))
+        content = message.get("content")
         for block in content if isinstance(content, list) else ():
             block = object_dict(block)
             if block.get("type") == "tool_use":
@@ -316,9 +337,9 @@ def claude_native_event(packet: dict, direction: object, thread: str, date: int)
     elif direction == "incoming" and message_type == "result":
         name = "turn.completed"
         state = "error" if packet.get("is_error") is True else "done"
-    if state or native_id or cwd or title:
+    if state or native_id or cwd or title or model:
         return ProviderEvent("claude", thread, date, name, native_id, cwd, kind, state, tool, request_id,
-                             native=True, title=title, question=question)
+                             native=True, title=title, question=question, model=model)
     return None
 
 
@@ -355,6 +376,7 @@ class ThreadStatus:
     session_id: str | None = None
     cwd: str | None = None
     title: str | None = None
+    model: str | None = None
     pending: dict[str, str] = field(default_factory=dict)
     message_questions: dict[str, int] = field(default_factory=dict)
     question_messages: dict[str, str] = field(default_factory=dict)
@@ -369,6 +391,7 @@ class ThreadStatus:
         self.session_id = event.native_id or self.session_id
         self.cwd = event.cwd or self.cwd
         self.title = event.title or self.title
+        self.model = event.model or self.model
         if event.acp_request and event.event == "session.started":
             self.active_prompts = 0
             self.last_inner_completed_at = 0
@@ -436,7 +459,12 @@ class ThreadStatus:
             self.event = replace(self.event, date=date, event="user-input.resolved", state=state,
                                  message_question=False)
 
-    def report(self, environment_id: str | None, thread_title: str | None = None) -> dict:
+    def report(
+        self,
+        environment_id: str | None,
+        thread_title: str | None = None,
+        thread_model: str | None = None,
+    ) -> dict:
         event = self.event
         state = "blocked" if self.pending or self.message_questions else event.state
         kind = next(iter(self.pending.values()), "question" if self.message_questions else None)
@@ -453,7 +481,8 @@ class ThreadStatus:
                    "event_name": event_name, "tool_name": tool,
                    "mode": "tool_running" if tool else None, "t3_link": t3_link_for_thread(environment_id, event.thread),
                    "title": thread_title or self.title,
-                   "title_source": T3_TITLE_SOURCE if thread_title else "session" if self.title else None}
+                   "title_source": T3_TITLE_SOURCE if thread_title else "session" if self.title else None,
+                   "model": thread_model or self.model}
         status = {"state": state}
         if kind:
             status["kind"] = kind
@@ -574,6 +603,128 @@ def read_thread_titles(userdata: Path, thread_ids: set[str]) -> dict[str, str]:
         except sqlite3.Error:
             continue
     return titles
+
+
+def _model_from_selection_json(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return None
+    return extract_model_from_payload(parsed)
+
+
+def read_thread_models(userdata: Path, thread_ids: set[str]) -> dict[str, str]:
+    """Read active or configured model identifiers for T3 Code threads."""
+    models: dict[str, str] = {}
+    if not thread_ids:
+        return models
+    thread_list = list(thread_ids)
+
+    v2_path = userdata / "statev2.sqlite"
+    if v2_path.exists():
+        try:
+            with closing(sqlite3.connect(v2_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                # 1. Latest orchestration run's modelSelection per thread.
+                run_orders: dict[str, int] = {}
+                try:
+                    for start in range(0, len(thread_list), 500):
+                        batch = thread_list[start:start + 500]
+                        placeholders = ", ".join("?" for _ in batch)
+                        rows = db.execute(
+                            f"""SELECT thread_id, ordinal, payload_json
+                                FROM orchestration_v2_projection_runs
+                                WHERE thread_id IN ({placeholders})""",
+                            tuple(batch),
+                        )
+                        for thread_id, ordinal, payload_json in rows:
+                            thread = string(thread_id)
+                            if not thread:
+                                continue
+                            order = ordinal if isinstance(ordinal, int) else 0
+                            model = _model_from_selection_json(payload_json)
+                            if model and (thread not in models or order >= run_orders.get(thread, -1)):
+                                models[thread] = model
+                                run_orders[thread] = order
+                except sqlite3.Error:
+                    pass
+
+                # 2. Thread-level payload_json.modelSelection fallback.
+                missing = [thread for thread in thread_list if thread not in models]
+                if missing:
+                    try:
+                        for start in range(0, len(missing), 500):
+                            batch = missing[start:start + 500]
+                            placeholders = ", ".join("?" for _ in batch)
+                            rows = db.execute(
+                                f"""SELECT thread_id, payload_json
+                                    FROM orchestration_v2_projection_threads
+                                    WHERE thread_id IN ({placeholders})""",
+                                tuple(batch),
+                            )
+                            for thread_id, payload_json in rows:
+                                thread = string(thread_id)
+                                if not thread:
+                                    continue
+                                model = _model_from_selection_json(payload_json)
+                                if model:
+                                    models[thread] = model
+                    except sqlite3.Error:
+                        pass
+
+                # 3. Provider session model column fallback.
+                missing = [thread for thread in thread_list if thread not in models]
+                if missing:
+                    try:
+                        for start in range(0, len(missing), 500):
+                            batch = missing[start:start + 500]
+                            placeholders = ", ".join("?" for _ in batch)
+                            rows = db.execute(
+                                f"""SELECT thread_id, model, updated_at
+                                    FROM orchestration_v2_projection_provider_sessions
+                                    WHERE thread_id IN ({placeholders}) AND model IS NOT NULL""",
+                                tuple(batch),
+                            )
+                            latest_ms: dict[str, int] = {}
+                            for thread_id, raw_model, updated_at in rows:
+                                thread = string(thread_id)
+                                model = clean_model_identifier(raw_model)
+                                updated_ms = _parse_iso_ms(updated_at) or 0
+                                if thread and model and updated_ms >= latest_ms.get(thread, -1):
+                                    models[thread] = model
+                                    latest_ms[thread] = updated_ms
+                    except sqlite3.Error:
+                        pass
+        except sqlite3.Error:
+            pass
+
+    # 4. Legacy projection_threads.model_selection_json fallback.
+    for filename in ("statev2.sqlite", "state.sqlite"):
+        missing = [thread for thread in thread_list if thread not in models]
+        if not missing:
+            break
+        db_path = userdata / filename
+        if not db_path.exists():
+            continue
+        try:
+            with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                for start in range(0, len(missing), 500):
+                    batch = missing[start:start + 500]
+                    placeholders = ", ".join("?" for _ in batch)
+                    rows = db.execute(
+                        f"SELECT thread_id, model_selection_json FROM projection_threads WHERE thread_id IN ({placeholders})",
+                        tuple(batch),
+                    )
+                    for thread_id, selection_json in rows:
+                        thread = string(thread_id)
+                        model = _model_from_selection_json(selection_json)
+                        if thread and model:
+                            models[thread] = model
+        except sqlite3.Error:
+            continue
+
+    return models
 
 
 @dataclass(frozen=True)
@@ -849,16 +1000,20 @@ class T3CodeSource:
             if current is None:
                 threads[key] = status
             elif (status.event.date, not native) > (current.event.date, not current.event.native):
+                status.model = status.model or current.model
                 status.message_questions.update(current.message_questions)
                 status.question_messages = {**current.question_messages, **status.question_messages}
                 threads[key] = status
             else:
+                current.model = current.model or status.model
                 current.message_questions.update(status.message_questions)
                 current.question_messages = {**status.question_messages, **current.question_messages}
 
         recent = sorted(threads.items(),
                         key=lambda row: row[1].event.date)[-MAX_SESSIONS:]
-        titles = read_thread_titles(self.userdata, {thread for (_, thread), _ in recent})
+        recent_thread_ids = {thread for (_, thread), _ in recent}
+        titles = read_thread_titles(self.userdata, recent_thread_ids)
+        models = read_thread_models(self.userdata, recent_thread_ids)
         for key, status in recent:
             date = status.event.date
             previous = self.reported.get(key)
@@ -872,7 +1027,8 @@ class T3CodeSource:
             thread_title = titles.get(key[1])
             if not thread_title and previous_context.get("title_source") == T3_TITLE_SOURCE:
                 thread_title = previous_context.get("title")
-            report = status.report(self.environment_id, thread_title)
+            thread_model = models.get(key[1]) or status.model or previous_context.get("model")
+            report = status.report(self.environment_id, thread_title, thread_model)
             wait_cleared_at = None
             if report["status"]["state"] in {"working", "error"} and not status.event.ends_wait:
                 wait_cleared_at = status.wait_cleared_at

@@ -107,6 +107,7 @@ def make_status(
     cwd: str | None = "/Users/test/project",
     origin: str | None = None,
     stale: bool = False,
+    model: str | None = None,
     now: datetime | None = None,
 ) -> AgentStatus:
     now = now or datetime.now(timezone.utc)
@@ -123,6 +124,7 @@ def make_status(
         message="doing a thing",
         origin=origin,
         stale=stale,
+        model=model,
     )
 
 
@@ -246,6 +248,28 @@ class StatusBarTestCase(unittest.TestCase):
             raise unittest.SkipTest(f"AppKit unavailable in this session: {exc}")
         if cls.controller is None:
             raise unittest.SkipTest("StatusBarController could not be created")
+
+    def assert_controls_are_wired(self, window: NSWindow):
+        content = window.contentView()
+        self.assertIsNotNone(content)
+        for view in walk_views(content):
+            if not isinstance(view, NSControl):
+                continue
+            action = view.action()
+            if action is None:
+                continue
+            selector = action if isinstance(action, str) else action.decode()
+            target = view.target()
+            if target is None:
+                self.assertTrue(
+                    any(c.instancesRespondToSelector_(selector) for c in target_classes()),
+                    f"control has unroutable action {selector}",
+                )
+                continue
+            self.assertTrue(
+                target.respondsToSelector_(selector),
+                f"control targets {target} which does not implement {selector}",
+            )
 
 
 class MenuBarVisibilityTests(StatusBarTestCase):
@@ -874,28 +898,6 @@ class MenuBuildTests(StatusBarTestCase):
 
 class WindowBuildTests(StatusBarTestCase):
     """Settings and setup windows construct hundreds of views; a crash is a crash."""
-
-    def assert_controls_are_wired(self, window: NSWindow):
-        content = window.contentView()
-        self.assertIsNotNone(content)
-        for view in walk_views(content):
-            if not isinstance(view, NSControl):
-                continue
-            action = view.action()
-            if action is None:
-                continue
-            selector = action if isinstance(action, str) else action.decode()
-            target = view.target()
-            if target is None:
-                self.assertTrue(
-                    any(c.instancesRespondToSelector_(selector) for c in target_classes()),
-                    f"control has unroutable action {selector}",
-                )
-                continue
-            self.assertTrue(
-                target.respondsToSelector_(selector),
-                f"control targets {target} which does not implement {selector}",
-            )
 
     def test_settings_window_builds(self):
         window = sb.build_settings_window(self.controller)
@@ -2060,6 +2062,112 @@ class PureUiLogicTests(unittest.TestCase):
             sb.normalize_match_text("  Mixed CASE  "),
             sb.normalize_match_text("mixed case"),
         )
+
+
+class ModelColorsUITests(StatusBarTestCase):
+    def setUp(self):
+        self.target = sb.StatusBarController.alloc().init()
+        self.target.settings = AgentMonitorSettings()
+        self.target.settings_window = sb.build_settings_window(self.target)
+        self.target.refresh_settings_window()
+        self.saved = []
+        for context in (
+            patch.object(sb, "save_settings", side_effect=self.saved.append),
+            patch.object(sb.StatusBarController, "refresh_"),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def test_virtual_notch_displays_single_and_multiple_model_palettes(self):
+        controller = sb.StatusBarController.alloc().init()
+        self.addCleanup(controller.virtual_status_device.hide)
+        controller.settings = AgentMonitorSettings().with_virtual_status_device(True)
+        virtual = make_device("SidePulse Notch", device_id=sb.VIRTUAL_DEVICE_ID)
+        with patch.object(controller, "status_bar_devices", return_value=[virtual]):
+            for model, expected_hex in (
+                ("grok-4.6", "#FFFFFF"),
+                ("claude-opus-4-6", "#D97757"),
+                ("gemini-2.5-pro", "#3186FF"),
+                ("gpt-5.4", "#D0D0D0"),
+                (None, "#00E5FF"),
+            ):
+                controller.last_snapshot = make_snapshot(
+                    statuses=(make_status(provider="antigravity", model=model),)
+                )
+                controller.sync_virtual_status_device(AgentMode.WORKING, None)
+                view = controller.virtual_status_device.view
+                self.assertIsNotNone(view)
+                self.assertIsNone(view.wasm_error)
+                self.assertIn(expected_hex, view.current_program)
+
+            controller.last_snapshot = make_snapshot(
+                statuses=(
+                    make_status(agent_id="a1", provider="antigravity", model="claude-opus-4-6"),
+                    make_status(agent_id="a2", provider="antigravity", model="gemini-2.5-pro"),
+                )
+            )
+            controller.sync_virtual_status_device(AgentMode.WORKING, None)
+            multi_view = controller.virtual_status_device.view
+            self.assertIsNone(multi_view.wasm_error)
+            self.assertIn("#D97757", multi_view.current_program)
+            self.assertIn("#3186FF", multi_view.current_program)
+            self.assertIn("roll ", multi_view.current_program)
+
+    def test_animations_tab_model_color_controls_save_and_reject_invalid(self):
+        tabs = self.target.settings_fields["tabs"]
+        tabs.selectTabViewItemWithIdentifier_("animations")
+        checkbox = self.target.settings_buttons["model_colors_enabled"]
+        self.assertEqual(checkbox.state(), sb.NSOnState)
+        checkbox.performClick_(None)
+        self.assertFalse(self.saved[-1].model_colors.enabled)
+        checkbox.performClick_(None)
+        self.assertTrue(self.saved[-1].model_colors.enabled)
+
+        field = self.target.settings_fields["model_colors_cycle_seconds"]
+        field.selectText_(None)
+        editor = field.currentEditor()
+        self.assertIsNotNone(editor)
+        editor.setString_("4.5")
+        self.target.settings_window.makeFirstResponder_(None)
+        self.assertEqual(self.saved[-1].model_colors.cycle_seconds, 4.5)
+
+        count_before = len(self.saved)
+        for bad in ("oops", "0.1", "99", "nan"):
+            field.selectText_(None)
+            field.currentEditor().setString_(bad)
+            self.target.settings_window.makeFirstResponder_(None)
+            self.assertEqual(len(self.saved), count_before)
+
+    def test_model_colors_editor_window_wires_validates_and_resets(self):
+        self.target.show_model_colors_editor()
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.model_colors_editor_window.orderOut_, None)
+        self.assert_controls_are_wired(self.target.model_colors_editor_window)
+
+        preview = self.target.model_colors_editor_preview
+        self.assertIsNotNone(preview)
+        self.assertIsNone(preview.wasm_error)
+        self.assertIn("4 families", str(self.target.model_colors_editor_status.stringValue()))
+
+        # Invalid hex fails cleanly without saving.
+        self.target.model_colors_editor_fallback.setStringValue_("not-hex")
+        self.target.save_model_colors_editor()
+        self.assertEqual(self.saved, [])
+        self.assertEqual(preview.current_program, "off")
+
+        # Valid edit saves cleanly.
+        self.target.model_colors_editor_fallback.setStringValue_("#123456")
+        self.target.model_colors_editor_cycle_seconds.setStringValue_("3.0")
+        self.target.save_model_colors_editor()
+        self.assertEqual(len(self.saved), 1)
+        self.assertEqual(self.saved[-1].model_colors.fallback, ("#123456",))
+        self.assertEqual(self.saved[-1].model_colors.cycle_seconds, 3.0)
+
+        # Reset Defaults restores built-in values in the editor.
+        self.target.show_model_colors_editor()
+        self.target.reset_model_colors_editor_defaults()
+        self.assertEqual(str(self.target.model_colors_editor_fallback.stringValue()), "#00E5FF")
+        self.assertEqual(str(self.target.model_colors_editor_cycle_seconds.stringValue()), "2")
 
 
 if __name__ == "__main__":

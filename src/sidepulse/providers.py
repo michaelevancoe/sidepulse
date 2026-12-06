@@ -11,6 +11,7 @@ from typing import Any
 from .hook_commands import observer_script, windows_log_path
 
 from .models import HookEvent, parse_datetime
+from .model_colors import extract_model_from_payload
 from .origin import origin_label_from_payload, valid_t3_link
 
 try:
@@ -592,6 +593,7 @@ def parse_log_line(provider: str, line: str) -> HookEvent | None:
         ),
         origin=origin_label_from_payload(provider, normalized_raw),
         t3_link=valid_t3_link(normalized_raw.get("t3_link")),
+        model=extract_model_from_payload(normalized_raw),
     )
 
 
@@ -664,6 +666,8 @@ def normalize_event_payload(raw: dict[str, Any], event_name: str, logged_at: Any
     _copy_alias(normalized, "agentOrigin", "agent_origin")
     _copy_alias(normalized, "agentOriginKind", "agent_origin_kind")
     _copy_alias(normalized, "sidepulseOrigin", "sidepulse_origin")
+    for alias in ("modelId", "model_id", "modelName", "model_name", "selectedModel", "selected_model"):
+        _copy_alias(normalized, alias, "model")
     return normalized
 
 

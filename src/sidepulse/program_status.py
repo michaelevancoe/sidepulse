@@ -25,7 +25,7 @@ ACTIVE_NAMED_SESSION_WINDOW_MS = 3600000
 CONTEXT_LIMITS = {'provider': 128, 'session_id': 512, 'agent_id': 512,
                   'cwd': 4096, 'origin': 512, 'display_name': 512, 'tool_name': 512,
                   'mode': 64, 'event_name': 128, 'source_name': 256, 'title': 512, 'title_source': 16,
-                  't3_link': 1024}
+                  't3_link': 1024, 'model': 128}
 # Leave room for push-provider framing, sender keys, and JSON string escaping.
 MAX_PHONE_STATUS_BYTES = 1800
 MAX_BRIDGE_MESSAGE_BYTES = 2048
@@ -180,7 +180,7 @@ def bridge_update(update: dict) -> dict:
         else:
             result['status'].setdefault('title', title)
     # Keep native session identity for future provider links, not bulky paths or labels.
-    identity = {key: context[key] for key in ('provider', 'session_id') if key in context}
+    identity = {key: context[key] for key in ('provider', 'session_id', 'model') if key in context}
     if identity:
         result['context'] = identity
     return result
@@ -234,7 +234,7 @@ def _ignore_pane_update(previous: dict, update: dict) -> bool:
         return (previous['status'] == update['status']
                 and old_context.get('session_id') == new_context.get('session_id')
                 and all(old_context.get(field) == new_context[field]
-                        for field in ('provider', 'cwd', 'title', 'origin') if field in new_context))
+                        for field in ('provider', 'cwd', 'title', 'origin', 'model') if field in new_context))
     return source == TERMINAL_EVENT and old_source not in {HERDR_EVENT, TERMINAL_EVENT}
 
 
@@ -331,6 +331,14 @@ class ProgramState:
                 for field in fields:
                     if field in incoming:
                         context[field] = incoming[field]
+                previous_sid = context.get('session_id')
+                incoming_sid = incoming.get('session_id')
+                if (
+                    'model' in incoming
+                    and 'model' not in context
+                    and not (previous_sid and incoming_sid and previous_sid != incoming_sid)
+                ):
+                    context['model'] = incoming['model']
                 changed = False
                 if context != previous.get('context', {}):
                     self._apply_update('local', {**previous, 'seq': update['seq'], 'context': context})
@@ -592,6 +600,10 @@ class ProgramState:
                 if previous_source == T3_TITLE_SOURCE:
                     context['title_source'] = previous_source
             inherited = ('cwd', 'origin', 'title', 't3_link')
+            previous_sid = previous_context.get('session_id')
+            incoming_sid = context.get('session_id')
+            if not (previous_sid and incoming_sid and previous_sid != incoming_sid):
+                inherited += ('model',)
             if herdr_pane and context.get('event_name') == TERMINAL_EVENT:
                 inherited += ('provider', 'session_id')
             for field in inherited:
@@ -736,7 +748,8 @@ class ProgramState:
                 cwd=context.get('cwd'), tool_name=context.get('tool_name'), message=status.get('msg'), origin=origin or sender,
                 seq=update['seq'], session_link='sidepulse://sessions?' + urllib.parse.urlencode(
                     {'publisher': self.forward_publisher(sender, publisher), 'scope': scope}, quote_via=urllib.parse.quote),
-                stale=context.get('event_name') == SESSION_CLOSED_EVENT, t3_link=t3_link))
+                stale=context.get('event_name') == SESSION_CLOSED_EVENT, t3_link=t3_link,
+                model=context.get('model')))
         return tuple(result)
 
     def close(self):

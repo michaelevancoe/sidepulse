@@ -2,9 +2,11 @@
 from __future__ import annotations
 import hashlib
 import json
+from pathlib import Path
 import uuid
 import socket
 from urllib.parse import urlsplit
+from .model_colors import model_from_antigravity_transcript, model_from_transcript_file
 from .program_status import CONTEXT_LIMITS, MAX_OUTBOUND_MESSAGE_BYTES, hook_scope, validate_status
 
 
@@ -71,7 +73,7 @@ def provider_report(provider: str, scope: str, status: dict, context: dict) -> d
     if context.get('title'):
         status['title'] = clean_text(context['title'], 192)
     context = {key: value for key, value in context.items() if value is not None}
-    for field in ('origin', 'display_name', 'tool_name', 'source_name', 'title'):
+    for field in ('origin', 'display_name', 'tool_name', 'source_name', 'title', 'model'):
         if field in context:
             context[field] = clean_text(context[field], CONTEXT_LIMITS[field])
     return {'v': 1, 'type': 'program_status', 'scope': scope,
@@ -125,6 +127,14 @@ def hook_report(provider: str, line: dict) -> dict | None:
         message = question_text(record.raw.get('tool_input')) or message
     if message:
         status['msg'] = clean_text(message, MAX_OUTBOUND_MESSAGE_BYTES)
+    model = record.model
+    if not model:
+        transcript_path = record.raw.get('transcript_path') or record.raw.get('transcriptPath')
+        if isinstance(transcript_path, str) and transcript_path:
+            if provider == 'antigravity':
+                model = model_from_antigravity_transcript(transcript_path)
+            else:
+                model = model_from_transcript_file(Path(transcript_path))
     # Presentation metadata travels as JSON context outside the OSC status fields.
     context = {
         'session_id': record.session_id, 'agent_id': record.agent_id,
@@ -132,6 +142,7 @@ def hook_report(provider: str, line: dict) -> dict | None:
         'display_name': interpreted.display_name, 'tool_name': record.tool_name,
         'mode': interpreted.mode.value, 'event_name': record.event_name,
         'title': title, 'title_source': 'session' if session_title else 'prompt',
+        'model': model,
     }
     result = provider_report(provider, scope, status, context)
     if provider == 'claude':

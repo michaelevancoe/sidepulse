@@ -22,6 +22,7 @@ from .models import (
     provider_label,
 )
 from .junie_index import junie_session_info, junie_session_project_dir
+from .model_colors import clean_model_identifier, extract_model_from_payload
 from .origin import origin_label_from_payload
 from .providers import detect_log_path, parse_log_line
 from .settings import AgentMonitorSettings, load_settings
@@ -54,6 +55,7 @@ class StatusMetadata:
     cwd: str | None = None
     title: str | None = None
     origin: str | None = None
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -609,6 +611,7 @@ def iter_codex_transcript_file(path: Path) -> Iterable[HookEvent]:
 
     cwd = None
     turn_id = None
+    model = None
     for line in read_recent_lines(path, CODEX_TRANSCRIPT_MAX_LINES):
         try:
             row = json.loads(line)
@@ -623,9 +626,14 @@ def iter_codex_transcript_file(path: Path) -> Iterable[HookEvent]:
         if not isinstance(payload, dict):
             continue
 
+        if row_type == "session_meta":
+            model = clean_model_identifier(payload.get("model")) or model
+            continue
+
         if row_type == "turn_context":
             cwd = _string_or_none(payload.get("cwd")) or cwd
             turn_id = _string_or_none(payload.get("turn_id")) or turn_id
+            model = clean_model_identifier(payload.get("model")) or model
             continue
 
         event = codex_transcript_event(
@@ -635,6 +643,7 @@ def iter_codex_transcript_file(path: Path) -> Iterable[HookEvent]:
             cwd=cwd,
             timestamp=timestamp,
             path=path,
+            model=model,
         )
         if event is not None:
             yield event
@@ -663,8 +672,10 @@ def codex_transcript_event(
     cwd: str | None,
     timestamp: datetime,
     path: Path,
+    model: str | None = None,
 ) -> HookEvent | None:
     payload_type = payload.get("type")
+    extra = {"model": model} if model else {}
 
     if payload_type == "message":
         role = payload.get("role")
@@ -682,11 +693,13 @@ def codex_transcript_event(
                     "prompt": prompt,
                     "transcript_path": str(path),
                     "source": CODEX_TRANSCRIPT_PROVIDER,
+                    **extra,
                 },
                 session_id=session_id,
                 turn_id=turn_id,
                 cwd=cwd,
                 message=prompt,
+                model=model,
             )
         if role == "assistant":
             message = message_text_from_content(payload.get("content"))
@@ -702,11 +715,13 @@ def codex_transcript_event(
                     "last_assistant_message": message,
                     "transcript_path": str(path),
                     "source": CODEX_TRANSCRIPT_PROVIDER,
+                    **extra,
                 },
                 session_id=session_id,
                 turn_id=turn_id,
                 cwd=cwd,
                 message=message,
+                model=model,
             )
 
     if payload_type == "function_call":
@@ -725,11 +740,13 @@ def codex_transcript_event(
                 "tool_use_id": payload.get("call_id"),
                 "transcript_path": str(path),
                 "source": CODEX_TRANSCRIPT_PROVIDER,
+                **extra,
             },
             session_id=session_id,
             turn_id=turn_id,
             cwd=cwd,
             tool_name=tool_name,
+            model=model,
         )
 
     if payload_type == "function_call_output":
@@ -746,10 +763,12 @@ def codex_transcript_event(
                 "tool_use_id": payload.get("call_id"),
                 "transcript_path": str(path),
                 "source": CODEX_TRANSCRIPT_PROVIDER,
+                **extra,
             },
             session_id=session_id,
             turn_id=turn_id,
             cwd=cwd,
+            model=model,
         )
 
     if payload_type == "task_complete":
@@ -766,11 +785,13 @@ def codex_transcript_event(
                 "last_assistant_message": message,
                 "transcript_path": str(path),
                 "source": CODEX_TRANSCRIPT_PROVIDER,
+                **extra,
             },
             session_id=session_id,
             turn_id=turn_id,
             cwd=cwd,
             message=message,
+            model=model,
         )
 
     return None
@@ -789,6 +810,7 @@ def iter_claude_transcript_file(path: Path) -> Iterable[HookEvent]:
     last_event_at = None
     last_event_name = None
     last_cwd = None
+    last_model = None
     emitted_event = False
     for line in read_recent_lines(path, CLAUDE_TRANSCRIPT_MAX_LINES):
         try:
@@ -799,17 +821,20 @@ def iter_claude_transcript_file(path: Path) -> Iterable[HookEvent]:
             continue
 
         last_cwd = _string_or_none(row.get("cwd")) or last_cwd
+        last_model = extract_model_from_payload(row) or last_model
         event = claude_transcript_event(
             row,
             session_id=session_id,
             timestamp=parse_transcript_timestamp(row),
             path=path,
+            fallback_model=last_model,
         )
         if event is not None:
             emitted_event = True
             last_event_at = event.logged_at
             last_event_name = event.event_name
             last_cwd = event.cwd or last_cwd
+            last_model = event.model or last_model
             yield event
 
     if not emitted_event or last_event_at is None:
@@ -833,10 +858,12 @@ def iter_claude_transcript_file(path: Path) -> Iterable[HookEvent]:
             "message": "Claude transcript file changed after the last embedded event.",
             "transcript_path": str(path),
             "source": CLAUDE_TRANSCRIPT_PROVIDER,
+            **({"model": last_model} if last_model else {}),
         },
         session_id=session_id,
         cwd=last_cwd,
         message="Claude transcript file changed after the last embedded event.",
+        model=last_model,
     )
 
 
@@ -864,9 +891,12 @@ def claude_transcript_event(
     session_id: str,
     timestamp: datetime,
     path: Path,
+    fallback_model: str | None = None,
 ) -> HookEvent | None:
     row_type = row.get("type")
     cwd = _string_or_none(row.get("cwd"))
+    model = extract_model_from_payload(row) or fallback_model
+    extra = {"model": model} if model else {}
 
     if row_type == "user":
         if row.get("isMeta") is True or row.get("isCompactSummary") is True:
@@ -889,9 +919,11 @@ def claude_transcript_event(
                     "tool_use_id": row.get("sourceToolAssistantUUID"),
                     "transcript_path": str(path),
                     "source": CLAUDE_TRANSCRIPT_PROVIDER,
+                    **extra,
                 },
                 session_id=session_id,
                 cwd=cwd,
+                model=model,
             )
 
         prompt = message_text_from_content(content)
@@ -910,10 +942,12 @@ def claude_transcript_event(
                 "prompt": prompt,
                 "transcript_path": str(path),
                 "source": CLAUDE_TRANSCRIPT_PROVIDER,
+                **extra,
             },
             session_id=session_id,
             cwd=cwd,
             message=prompt,
+            model=model,
         )
 
     if row_type == "assistant":
@@ -938,10 +972,12 @@ def claude_transcript_event(
                     "tool_use_id": tool_use.get("id"),
                     "transcript_path": str(path),
                     "source": CLAUDE_TRANSCRIPT_PROVIDER,
+                    **extra,
                 },
                 session_id=session_id,
                 cwd=cwd,
                 tool_name=tool_name,
+                model=model,
             )
 
         if message.get("stop_reason") == "end_turn":
@@ -957,10 +993,12 @@ def claude_transcript_event(
                     "last_assistant_message": text,
                     "transcript_path": str(path),
                     "source": CLAUDE_TRANSCRIPT_PROVIDER,
+                    **extra,
                 },
                 session_id=session_id,
                 cwd=cwd,
                 message=text,
+                model=model,
             )
 
     return None
@@ -1037,6 +1075,7 @@ def metadata_for_record(
         cwd=status_metadata.cwd or session_metadata.cwd,
         title=status_metadata.title or session_metadata.title,
         origin=status_metadata.origin or session_metadata.origin,
+        model=status_metadata.model or session_metadata.model,
     )
 
 
@@ -1052,6 +1091,10 @@ def update_metadata(metadata: StatusMetadata, record: HookEvent) -> None:
     origin = record.origin or origin_label_from_payload(record.provider, record.raw)
     if origin:
         metadata.origin = origin
+
+    model = record.model or extract_model_from_payload(record.raw)
+    if model:
+        metadata.model = model
 
 
 def project_dir_from_event(record: HookEvent) -> str | None:
@@ -1106,6 +1149,7 @@ def status_from_event(record: HookEvent, metadata: StatusMetadata | None = None)
         message=record.message,
         origin=record.origin or metadata.origin or origin_label_from_payload(record.provider, record.raw),
         t3_link=record.t3_link,
+        model=record.model or metadata.model,
     )
 
 
@@ -1453,6 +1497,7 @@ def agent_status_from_dict(data: object) -> AgentStatus | None:
             origin=_string_or_none(data.get("origin")),
             stale=bool(data.get("stale", False)),
             t3_link=_string_or_none(data.get("t3_link")),
+            model=_string_or_none(data.get("model")),
         )
     except Exception:
         return None
@@ -1635,6 +1680,7 @@ def _replace_stale(status: AgentStatus, stale: bool) -> AgentStatus:
         origin=status.origin,
         stale=stale,
         t3_link=status.t3_link,
+        model=status.model,
     )
 
 
@@ -1655,6 +1701,7 @@ def _replace_mode(status: AgentStatus, mode: AgentMode) -> AgentStatus:
         origin=status.origin,
         stale=status.stale,
         t3_link=status.t3_link,
+        model=status.model,
     )
 
 

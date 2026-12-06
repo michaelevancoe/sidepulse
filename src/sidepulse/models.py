@@ -59,6 +59,7 @@ class HookEvent:
     message: str | None = None
     origin: str | None = None
     t3_link: str | None = None
+    model: str | None = None
 
     @property
     def status_key(self) -> str:
@@ -86,6 +87,7 @@ class AgentStatus:
     seq: int | None = None
     session_link: str | None = None
     t3_link: str | None = None
+    model: str | None = None
 
     @property
     def is_remote_herdr(self) -> bool:
@@ -127,6 +129,7 @@ class AgentStatus:
             **({"seq": self.seq} if self.seq is not None else {}),
             **({"session_link": self.session_link} if self.session_link else {}),
             **({"t3_link": self.t3_link} if self.t3_link else {}),
+            **({"model": self.model} if self.model else {}),
         }
 
 
