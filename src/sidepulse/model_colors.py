@@ -526,12 +526,14 @@ def _eight_led_roll_palette(palette: Sequence[str], *, max_slots: int = 8) -> li
     if len(set(colors)) == 1:
         return [colors[0]] * min(3, slot_limit)
     if len(colors) == 2:
+        if slot_limit >= 8:
+            return [colors[0], colors[0], colors[1], colors[1], colors[0], colors[0], colors[1], colors[1]]
         if slot_limit >= 4:
             return [colors[0], colors[0], colors[1], colors[1]]
         return [colors[0], colors[1]]
     if len(colors) == 3:
-        if slot_limit >= 6:
-            return [colors[0], colors[0], colors[1], colors[1], colors[2], colors[2]]
+        if slot_limit >= 8:
+            return [colors[(index * len(colors)) // 8] for index in range(8)]
         if slot_limit >= 3:
             return [colors[0], colors[1], colors[2]]
         return [colors[0], colors[1]]

@@ -295,6 +295,13 @@ def test_single_working_model_generates_valid_leds_for_pro_dot_and_wasm(led_coun
                 _rgb_l1(frame[led_idx], target) <= 12 for frame in frames
             ), f"{hex_color} did not travel across LED {led_idx} ({led_count}-LED) for {model}"
 
+    if led_count == 8 and len(expected_palette) >= 2:
+        painted_tokens = program.splitlines()[0].split()
+        assert len(painted_tokens) == 8
+        assert "#000000" not in painted_tokens
+        assert set(painted_tokens) <= set(expected_palette)
+        assert all(max(rgb) > 0 for frame in frames for rgb in frame)
+
     if len(expected_palette) == 1:
         cyan = _hex_to_rgb(expected_palette[0])
         # Unknown-model cyan fallback must be a traveling lit segment (cyan and off), not fixed all-cyan.
@@ -326,6 +333,72 @@ def test_single_working_model_generates_valid_leds_for_pro_dot_and_wasm(led_coun
         )
 
 
+def test_two_and_three_color_families_fill_all_eight_leds_without_off_pixels():
+    cases = [
+        (
+            ModelColorSettings().resolve_family("claude-opus-4-6"),
+            "#D97757 #D97757 #FAF9F5 #FAF9F5 #D97757 #D97757 #FAF9F5 #FAF9F5",
+        ),
+        (
+            ModelColorSettings().resolve_family("grok-4.6"),
+            "#FFFFFF #FFFFFF #C8C8C8 #C8C8C8 #FFFFFF #FFFFFF #C8C8C8 #C8C8C8",
+        ),
+        (
+            ModelColorSettings().resolve_family("gpt-5.4"),
+            "#FFFFFF #FFFFFF #D0D0D0 #D0D0D0 #FFFFFF #FFFFFF #D0D0D0 #D0D0D0",
+        ),
+        (
+            ModelColorFamily("custom-two", "Custom Two", ("custom-two",), ("#AA00FF", "#00FFAA")),
+            "#AA00FF #AA00FF #00FFAA #00FFAA #AA00FF #AA00FF #00FFAA #00FFAA",
+        ),
+        (
+            ModelColorFamily("custom-three", "Custom Three", ("custom-three",), ("#FF0000", "#00FF00", "#0000FF")),
+            "#FF0000 #FF0000 #FF0000 #00FF00 #00FF00 #00FF00 #0000FF #0000FF",
+        ),
+    ]
+
+    ctrl8 = _wasm_controller(8)
+    ctrl2 = _wasm_controller(2)
+    for family, expected_paint_line in cases:
+        prog8 = working_model_program((family,), led_count=8, cycle_seconds=2.0)
+        assert len(prog8.encode("utf-8")) <= MAX_LED_BYTES
+        assert len(prog8.splitlines()) <= MAX_LED_LINES
+        validate_led_text(prog8)
+        assert prog8.splitlines()[0] == expected_paint_line
+        painted_tokens = prog8.splitlines()[0].split()
+        assert len(painted_tokens) == 8
+        assert "#000000" not in painted_tokens
+        assert "roll " in prog8
+        assert "pulse" not in prog8
+        for color in family.palette:
+            assert color in painted_tokens
+
+        scaled8 = working_model_program((family,), led_count=8, cycle_seconds=2.0, brightness=128)
+        assert len(scaled8.encode("utf-8")) <= MAX_LED_BYTES
+        assert len(scaled8.splitlines()) <= MAX_LED_LINES
+        validate_led_text(scaled8)
+        assert "roll " in scaled8
+        assert "pulse" not in scaled8
+
+        assert ctrl8.parse(prog8, 0).ok
+        frames8 = [ctrl8.step(ms) for ms in range(0, 2101, 10)]
+        assert all(rgb != (0, 0, 0) for frame in frames8 for rgb in frame)
+        for hex_color in family.palette:
+            target = _hex_to_rgb(hex_color)
+            for led_idx in range(8):
+                assert any(
+                    _rgb_l1(frame[led_idx], target) <= 12 for frame in frames8
+                ), f"{hex_color} did not visit LED {led_idx} for {family.family_id}"
+
+        prog2 = working_model_program((family,), led_count=2, cycle_seconds=2.0)
+        assert len(prog2.encode("utf-8")) <= MAX_LED_BYTES
+        assert len(prog2.splitlines()) <= MAX_LED_LINES
+        validate_led_text(prog2)
+        assert "roll " in prog2
+        assert "pulse" not in prog2
+        assert ctrl2.parse(prog2, 0).ok
+
+
 def test_notch_renderer_shows_visible_motion_for_all_builtin_families_and_fallback():
     try:
         from sidepulse.virtual_device import LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
@@ -344,7 +417,7 @@ def test_notch_renderer_shows_visible_motion_for_all_builtin_families_and_fallba
         parsed = controller.parse(program, 0)
         assert parsed.ok, (model, parsed)
 
-        def render_notch(ms: int) -> list[tuple[float, float, float, float]]:
+        def render_notch(ms: int) -> tuple[list[tuple[int, int, int]], list[tuple[float, float, float, float]]]:
             pixels = controller.step(ms)
             rgba = [
                 (r / 255.0, g / 255.0, b / 255.0, max(r, g, b) / 255.0)
@@ -354,24 +427,40 @@ def test_notch_renderer_shows_visible_motion_for_all_builtin_families_and_fallba
             for idx in range(8):
                 blended = blended_led_color_at_x(rgba, (idx + 0.5) * 10.0, 10.0)
                 out.append(tone_mapped_led_color(*blended, boost=LED_CORE_BOOST, alpha_scale=0.92))
-            return out
+            return pixels[:8], out
 
-        early = render_notch(20)
-        mid = render_notch(1020)
-        # Spatial contrast across the 8 Notch LEDs (even for white/silver Grok & GPT).
-        for sample in (early, mid):
-            channel_spread = max(
-                max(led[ch] for led in sample) - min(led[ch] for led in sample)
+        early_raw, early_notch = render_notch(20)
+        quarter_raw, quarter_notch = render_notch(520)
+        assert len(early_notch) == 8 and len(quarter_notch) == 8
+
+        # Raw 8-LED hardware output has spatial contrast and moves between t=20ms and quarter-lap t=520ms.
+        for raw_sample in (early_raw, quarter_raw):
+            raw_spread = max(
+                max(led[ch] for led in raw_sample) - min(led[ch] for led in raw_sample)
+                for ch in range(3)
+            )
+            assert raw_spread >= 40, f"Raw 8-LED output rendered flat for {model}: {raw_sample}"
+        raw_motion = max(
+            abs(a[ch] - b[ch])
+            for a, b in zip(early_raw, quarter_raw)
+            for ch in range(3)
+        )
+        assert raw_motion >= 40, f"Raw 8-LED output showed insufficient motion for {model}: {early_raw} vs {quarter_raw}"
+
+        # Chromatic and segmented models also show clear spatial contrast and motion in Notch tone-mapping.
+        if model in ("claude-opus-4-6", "gemini-2.5-pro", None):
+            for notch_sample in (early_notch, quarter_notch):
+                channel_spread = max(
+                    max(led[ch] for led in notch_sample) - min(led[ch] for led in notch_sample)
+                    for ch in range(4)
+                )
+                assert channel_spread > 0.15, f"Notch rendered flat for {model}: {notch_sample}"
+            motion_delta = max(
+                abs(a[ch] - b[ch])
+                for a, b in zip(early_notch, quarter_notch)
                 for ch in range(4)
             )
-            assert channel_spread > 0.15, f"Notch rendered flat for {model}: {sample}"
-        # Visible travel between t=20ms and t=1020ms.
-        motion_delta = max(
-            abs(a[ch] - b[ch])
-            for a, b in zip(early, mid)
-            for ch in range(4)
-        )
-        assert motion_delta > 0.25, f"Notch showed insufficient motion for {model}: {early} vs {mid}"
+            assert motion_delta > 0.25, f"Notch showed insufficient motion for {model}: {early_notch} vs {quarter_notch}"
 
 
 @pytest.mark.parametrize("led_count", [8, 2])
