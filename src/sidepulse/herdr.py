@@ -10,6 +10,7 @@ import socket
 import subprocess
 import time
 
+from .model_colors import extract_model_from_payload
 from .program_adapter import clean_text
 from .program_status import (
     CONTEXT_LIMITS, HERDR_EVENT, SEGMENT, SESSION_CLOSED_EVENT, StatusError, session_link_identity, text,
@@ -75,7 +76,8 @@ def _agent_report(scope: str, agent: dict) -> dict:
         context.update(title=clean_text(title, CONTEXT_LIMITS['title']), title_source='session')
     native = agent.get('agent_session')
     native_id = native.get('value') if isinstance(native, dict) and native.get('kind') == 'id' else None
-    for field, value in (('session_id', native_id), ('cwd', agent.get('foreground_cwd') or agent.get('cwd'))):
+    for field, value in (('session_id', native_id), ('cwd', agent.get('foreground_cwd') or agent.get('cwd')),
+                         ('model', extract_model_from_payload(agent))):
         if isinstance(value, str) and value:
             try:
                 context[field] = text(value, CONTEXT_LIMITS[field], field)

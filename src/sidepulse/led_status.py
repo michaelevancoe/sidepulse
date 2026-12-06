@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from importlib.resources import files
 from pathlib import Path
+from typing import TYPE_CHECKING, Iterable
 
 from .device_writer import (
     DEFAULT_FILE_NAME,
@@ -14,8 +15,17 @@ from .device_writer import (
     resolve_target_path,
     write_led_program,
 )
-from .models import AgentMode
+from .model_colors import (
+    DEFAULT_FALLBACK_PALETTE,
+    DEFAULT_MODEL_CYCLE_SECONDS,
+    FALLBACK_MODEL_FAMILY_ID,
+    working_model_program,
+)
+from .models import AgentMode, AgentStatus
 from .status_reader import read_status_bytes
+
+if TYPE_CHECKING:
+    from .settings import AgentMonitorSettings
 
 
 class LedDisplayState(str, Enum):
@@ -190,6 +200,67 @@ def program_for_agent_mode(
     return program_for_display_state(
         state,
         led_count=led_count,
+        brightness=brightness,
+    )
+
+
+def program_for_agent_snapshot(
+    mode: AgentMode,
+    statuses: Iterable[AgentStatus],
+    *,
+    settings: "AgentMonitorSettings",
+    led_count: int = 8,
+    brightness: int | float = 255,
+) -> str:
+    """Resolve the LED program for an aggregate mode and active sessions."""
+    animation = settings.agent_animation(mode)
+    if (
+        display_state_for_mode(mode) != LedDisplayState.WORKING
+        or not settings.model_colors.enabled
+        or animation.style in {"off", "immediate-off"}
+    ):
+        return program_for_agent_mode(
+            mode,
+            led_count=led_count,
+            brightness=brightness,
+            animation_style=animation.style,
+            custom_program=animation.custom_program,
+        )
+
+    families = settings.model_colors.working_families(statuses)
+    if not families or (
+        len(families) == 1 and families[0].family_id == FALLBACK_MODEL_FAMILY_ID
+    ):
+        if animation.style not in {"default", "cyan-roll"}:
+            return program_for_agent_mode(
+                mode,
+                led_count=led_count,
+                brightness=brightness,
+                animation_style=animation.style,
+                custom_program=animation.custom_program,
+            )
+        if (
+            settings.model_colors.fallback == DEFAULT_FALLBACK_PALETTE
+            and abs(settings.model_colors.cycle_seconds - DEFAULT_MODEL_CYCLE_SECONDS) < 1e-6
+        ):
+            return program_for_agent_mode(
+                mode,
+                led_count=led_count,
+                brightness=brightness,
+                animation_style=animation.style,
+                custom_program=animation.custom_program,
+            )
+        return working_model_program(
+            (settings.model_colors.fallback_family(),),
+            led_count=led_count,
+            cycle_seconds=settings.model_colors.cycle_seconds,
+            brightness=brightness,
+        )
+
+    return working_model_program(
+        families,
+        led_count=led_count,
+        cycle_seconds=settings.model_colors.cycle_seconds,
         brightness=brightness,
     )
 

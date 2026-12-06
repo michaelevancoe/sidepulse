@@ -61,6 +61,10 @@
           "type": "string",
           "maxLength": 128
         },
+        "model": {
+          "type": "string",
+          "maxLength": 128
+        },
         "session_id": {
           "type": "string",
           "maxLength": 512

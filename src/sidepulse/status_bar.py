@@ -141,6 +141,7 @@ from .led_status import (
     normalize_brightness,
     normalized_device_name,
     program_for_agent_mode,
+    program_for_agent_snapshot,
 )
 from .links import IOSLink, load_ios_links, remove_ios_link, send_ios_program
 from .virtual_device import (
@@ -194,6 +195,14 @@ from .session_actions import (
     session_open_target,
 )
 from .text_utils import truncate_text
+from .model_colors import (
+    DEFAULT_MODEL_CYCLE_SECONDS,
+    MAX_MODEL_CYCLE_SECONDS,
+    MIN_MODEL_CYCLE_SECONDS,
+    ModelColorSettings,
+    parse_model_colors_editor_input,
+    working_model_program,
+)
 from .settings import (
     ANIMATION_STATE_LID_CLOSED,
     ANIMATION_STATE_LID_OPEN,
@@ -553,6 +562,13 @@ class StatusBarController(NSObject):
         self.agent_animation_editor_preview_status = None
         self.agent_animation_profile_editor_window = None
         self.agent_animation_profile_editor_name = None
+        self.model_colors_editor_window = None
+        self.model_colors_editor_enabled = None
+        self.model_colors_editor_cycle_seconds = None
+        self.model_colors_editor_fallback = None
+        self.model_colors_editor_families = None
+        self.model_colors_editor_preview = None
+        self.model_colors_editor_status = None
         self.selected_agent_animation_profile_id = (
             self.settings.matching_agent_animation_profile_id()
             or AGENT_ANIMATION_PROFILE_CUSTOM
@@ -1167,8 +1183,38 @@ class StatusBarController(NSObject):
     def saveAgentListTiming_(self, _sender):
         self.save_agent_list_timing_from_fields()
 
+    @objc.IBAction
+    def toggleModelColors_(self, sender):
+        self.set_model_colors_enabled(sender.state() == NSOnState)
+
+    @objc.IBAction
+    def saveModelColorCycle_(self, _sender):
+        self.save_model_color_cycle_from_field()
+
+    @objc.IBAction
+    def showModelColorsEditor_(self, _sender):
+        self.show_model_colors_editor()
+
+    @objc.IBAction
+    def refreshModelColorsEditorPreview_(self, _sender):
+        self.refresh_model_colors_editor_preview()
+
+    @objc.IBAction
+    def saveModelColorsEditor_(self, _sender):
+        self.save_model_colors_editor()
+
+    @objc.IBAction
+    def resetModelColorsDefaults_(self, _sender):
+        self.reset_model_colors_editor_defaults()
+
+    @objc.IBAction
+    def cancelModelColorsEditor_(self, _sender):
+        if self.model_colors_editor_window is not None:
+            self.model_colors_editor_window.orderOut_(None)
+        self.refresh_settings_window()
+
     def windowShouldClose_(self, window):
-        if window == self.settings_window:
+        if window in (self.settings_window, getattr(self, "model_colors_editor_window", None)):
             window.makeFirstResponder_(None)
         return True
 
@@ -1527,7 +1573,12 @@ class StatusBarController(NSObject):
             self.agent_animation_editor_window is not None
             and self.agent_animation_editor_window.isVisible()
         )
-        if not settings_visible and not editor_visible:
+        model_editor_window = getattr(self, "model_colors_editor_window", None)
+        model_editor_visible = (
+            model_editor_window is not None
+            and model_editor_window.isVisible()
+        )
+        if not settings_visible and not editor_visible and not model_editor_visible:
             self.stop_agent_animation_preview_timer()
             return
         if settings_visible:
@@ -1546,6 +1597,8 @@ class StatusBarController(NSObject):
                             menu_preview.setNeedsDisplay_(True)
         if editor_visible and self.agent_animation_editor_preview is not None:
             self.agent_animation_editor_preview.setNeedsDisplay_(True)
+        if model_editor_visible and getattr(self, "model_colors_editor_preview", None) is not None:
+            self.model_colors_editor_preview.setNeedsDisplay_(True)
 
     def show_setup_window_if_needed(self) -> None:
         if should_show_setup_window(self.settings):
@@ -1795,6 +1848,14 @@ class StatusBarController(NSObject):
         set_checkbox_state(
             self.settings_buttons.get("battery_power_preview"),
             self.settings.battery_show_on_power_change,
+        )
+        set_checkbox_state(
+            self.settings_buttons.get("model_colors_enabled"),
+            self.settings.model_colors.enabled,
+        )
+        set_text_control_value(
+            self.settings_fields.get("model_colors_cycle_seconds"),
+            f"{self.settings.model_colors.cycle_seconds:g}",
         )
         for mode_value in ANIMATION_UI_STATES:
             popup = self.settings_fields.get(f"agent_animation_{mode_value}")
@@ -2774,8 +2835,166 @@ class StatusBarController(NSObject):
         NSApp.activateIgnoringOtherApps_(True)
 
     def textDidChange_(self, notification) -> None:
-        if notification.object() is self.agent_animation_editor_program:
+        sender = notification.object()
+        if sender is self.agent_animation_editor_program:
             self.refresh_agent_animation_editor_preview()
+        elif sender is getattr(self, "model_colors_editor_families", None):
+            self.refresh_model_colors_editor_preview()
+
+    def controlTextDidChange_(self, notification) -> None:
+        sender = notification.object()
+        if sender in (
+            getattr(self, "model_colors_editor_cycle_seconds", None),
+            getattr(self, "model_colors_editor_fallback", None),
+        ):
+            self.refresh_model_colors_editor_preview()
+
+    def set_model_colors_enabled(self, enabled: bool) -> None:
+        try:
+            self.settings = self.settings.with_model_colors_enabled(enabled)
+            save_settings(self.settings)
+        except Exception as exc:
+            self.set_settings_message(f"Could not save model color setting: {exc}")
+            self.settings = load_settings()
+            self.refresh_settings_window()
+            return
+
+        self.reset_led_controllers_for_display_change()
+        self.set_settings_message(
+            f"Model-colored working lights {'enabled' if enabled else 'disabled'}."
+        )
+        self.refresh_settings_window()
+        self.refresh_(None)
+
+    def save_model_color_cycle_from_field(self) -> None:
+        cycle_text = text_control_value(self.settings_fields.get("model_colors_cycle_seconds"))
+        try:
+            seconds = float(cycle_text) if cycle_text else DEFAULT_MODEL_CYCLE_SECONDS
+        except ValueError:
+            self.set_settings_message("Model color cycle length must be numeric.")
+            return
+        if not math.isfinite(seconds) or not (
+            MIN_MODEL_CYCLE_SECONDS <= seconds <= MAX_MODEL_CYCLE_SECONDS
+        ):
+            self.set_settings_message(
+                f"Model color cycle must be between {MIN_MODEL_CYCLE_SECONDS:g} and {MAX_MODEL_CYCLE_SECONDS:g} seconds."
+            )
+            return
+        if abs(seconds - self.settings.model_colors.cycle_seconds) < 1e-9:
+            return
+        try:
+            settings = self.settings.with_model_color_cycle_seconds(seconds)
+            save_settings(settings)
+            self.settings = settings
+        except Exception as exc:
+            self.set_settings_message(f"Could not save model color cycle: {exc}")
+            self.settings = load_settings()
+            self.refresh_settings_window()
+            return
+
+        self.reset_led_controllers_for_display_change()
+        self.set_settings_message(f"Model color cycle saved ({seconds:g}s per model).")
+        self.refresh_settings_window()
+        self.refresh_(None)
+
+    def _populate_model_colors_editor(self, model_colors: ModelColorSettings) -> None:
+        set_checkbox_state(self.model_colors_editor_enabled, model_colors.enabled)
+        set_field_value(
+            self.model_colors_editor_cycle_seconds,
+            f"{model_colors.cycle_seconds:g}",
+        )
+        set_field_value(
+            self.model_colors_editor_fallback,
+            ", ".join(model_colors.fallback),
+        )
+        set_text_control_value(
+            self.model_colors_editor_families,
+            json.dumps(
+                [family.to_dict() for family in model_colors.families],
+                indent=2,
+            ),
+        )
+        self.refresh_model_colors_editor_preview()
+
+    def show_model_colors_editor(self) -> None:
+        if self.model_colors_editor_window is None:
+            self.model_colors_editor_window = build_model_colors_editor_window(self)
+        self._populate_model_colors_editor(self.settings.model_colors)
+        self.model_colors_editor_window.makeKeyAndOrderFront_(None)
+        self.start_agent_animation_preview_timer()
+        NSApp.activateIgnoringOtherApps_(True)
+
+    def _model_colors_from_editor(self) -> ModelColorSettings:
+        return parse_model_colors_editor_input(
+            enabled=checkbox_is_on(self.model_colors_editor_enabled),
+            cycle_text=text_control_value(self.model_colors_editor_cycle_seconds),
+            fallback_text=text_control_value(self.model_colors_editor_fallback),
+            families_json=text_control_value(self.model_colors_editor_families),
+        )
+
+    def refresh_model_colors_editor_preview(self) -> None:
+        preview = self.model_colors_editor_preview
+        status = self.model_colors_editor_status
+        if preview is None:
+            return
+        try:
+            parsed = self._model_colors_from_editor()
+            if not parsed.enabled:
+                animation = self.settings.agent_animation(AgentMode.WORKING)
+                program = program_for_agent_mode(
+                    AgentMode.WORKING,
+                    led_count=8,
+                    animation_style=animation.style,
+                    custom_program=animation.custom_program,
+                )
+                label = "Disabled (uses Working animation)"
+            else:
+                families = parsed.families or (parsed.fallback_family(),)
+                program = working_model_program(
+                    families,
+                    led_count=8,
+                    cycle_seconds=parsed.cycle_seconds,
+                )
+                noun = "family" if len(families) == 1 else "families"
+                label = f"{len(families)} {noun} · {parsed.cycle_seconds:g}s / model"
+            preview.setProgram_(program)
+            if preview.wasm_error:
+                raise ValueError(preview.wasm_error)
+        except Exception as exc:
+            preview.setProgram_("off")
+            if status is not None:
+                status.setStringValue_(str(exc))
+                status.setTextColor_(NSColor.systemRedColor())
+            return
+        if status is not None:
+            status.setStringValue_(label)
+            status.setTextColor_(NSColor.secondaryLabelColor())
+
+    def reset_model_colors_editor_defaults(self) -> None:
+        if self.model_colors_editor_window is None:
+            return
+        self._populate_model_colors_editor(ModelColorSettings())
+
+    def save_model_colors_editor(self) -> None:
+        try:
+            model_colors = self._model_colors_from_editor()
+            self.settings = self.settings.with_model_colors(model_colors)
+            save_settings(self.settings)
+        except Exception as exc:
+            if self.model_colors_editor_preview is not None:
+                self.model_colors_editor_preview.setProgram_("off")
+            if self.model_colors_editor_status is not None:
+                self.model_colors_editor_status.setStringValue_(str(exc))
+                self.model_colors_editor_status.setTextColor_(NSColor.systemRedColor())
+            self.set_settings_message(f"Could not save model colors: {exc}")
+            return
+
+        if self.model_colors_editor_window is not None:
+            self.model_colors_editor_window.orderOut_(None)
+        self.reset_led_controllers_for_display_change()
+        self.set_settings_message("Model color settings saved.")
+        self.refresh_settings_window()
+        self.refresh_(None)
 
     def refresh_agent_animation_editor_preview(self) -> None:
         preview = self.agent_animation_editor_preview
@@ -3140,14 +3359,13 @@ class StatusBarController(NSObject):
                 )
             )
         else:
-            animation = self.settings.agent_animation(mode)
             try:
-                program = program_for_agent_mode(
+                program = program_for_agent_snapshot(
                     mode,
+                    getattr(getattr(self, "last_snapshot", None), "statuses", ()),
+                    settings=self.settings,
                     led_count=8,
                     brightness=device.brightness,
-                    animation_style=animation.style,
-                    custom_program=animation.custom_program,
                 )
             except DeviceWriteError as exc:
                 log_status_bar(f"virtual animation error {MODE_LABELS[mode]}: {exc}")
@@ -4622,6 +4840,41 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         )
         edit_button.setRepresentedObject_(mode_value)
 
+    add_separator(agent_animations_tab, 24, 66, 612)
+    model_colors_enabled = add_checkbox(
+        agent_animations_tab,
+        "Model-colored working",
+        24,
+        24,
+        195,
+        24,
+        target,
+        "toggleModelColors:",
+    )
+    add_label(agent_animations_tab, "Cycle", 230, 25, 42, 22)
+    model_colors_cycle = add_editable_field(
+        agent_animations_tab,
+        "",
+        274,
+        24,
+        54,
+        24,
+    )
+    model_colors_cycle.setTarget_(target)
+    model_colors_cycle.setAction_("saveModelColorCycle:")
+    model_colors_cycle.cell().setSendsActionOnEndEditing_(True)
+    add_label(agent_animations_tab, "s / model", 334, 25, 72, 22)
+    add_button(
+        agent_animations_tab,
+        "Model Colors…",
+        502,
+        22,
+        134,
+        28,
+        target,
+        "showModelColorsEditor:",
+    )
+
     add_label(behavior_tab, "Agent List", 24, 398, 240, 24)
     add_label(behavior_tab, "Remove sessions after", 32, 356, 162, 22)
     session_timeout = add_editable_field(behavior_tab, "", 200, 354, 58, 24)
@@ -4743,6 +4996,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "status_history_status": history_status,
         "status_history_chart": history_chart,
         "agent_animation_profile": animation_profile,
+        "model_colors_cycle_seconds": model_colors_cycle,
         "message": message,
         "settings_path": settings_path,
         **{
@@ -4760,6 +5014,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "codex_transcripts": codex_transcripts,
         "claude_transcripts": claude_transcripts,
         "battery_power_preview": battery_power_preview,
+        "model_colors_enabled": model_colors_enabled,
         "delete_agent_animation_profile": delete_animation_profile,
     }
     return window
@@ -4852,6 +5107,122 @@ def build_agent_animation_editor_window(target: StatusBarController) -> NSWindow
         30,
         target,
         "saveAgentAnimationCustom:",
+    )
+    return window
+
+
+def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
+    install_standard_edit_menu()
+    width = 640
+    height = 440
+    style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+    window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        ((0, 0), (width, height)),
+        style,
+        NSBackingStoreBuffered,
+        False,
+    )
+    window.setTitle_("Model Colors")
+    window.setDelegate_(target)
+    window.setReleasedWhenClosed_(False)
+    window.center()
+    content = window.contentView()
+    target.model_colors_editor_enabled = add_checkbox(
+        content,
+        "Use model colors while working",
+        20,
+        398,
+        260,
+        24,
+        target,
+        "refreshModelColorsEditorPreview:",
+    )
+    add_label(content, "Cycle per model", 20, 362, 110, 22)
+    target.model_colors_editor_cycle_seconds = add_editable_field(
+        content,
+        "",
+        136,
+        360,
+        64,
+        24,
+    )
+    target.model_colors_editor_cycle_seconds.setDelegate_(target)
+    target.model_colors_editor_cycle_seconds.setTarget_(target)
+    target.model_colors_editor_cycle_seconds.setAction_("refreshModelColorsEditorPreview:")
+    add_label(content, "seconds (0.5–30)", 208, 362, 140, 22)
+    add_label(content, "Fallback colors", 20, 326, 110, 22)
+    target.model_colors_editor_fallback = add_editable_field(
+        content,
+        "",
+        136,
+        324,
+        220,
+        24,
+    )
+    target.model_colors_editor_fallback.setDelegate_(target)
+    target.model_colors_editor_fallback.setTarget_(target)
+    target.model_colors_editor_fallback.setAction_("refreshModelColorsEditorPreview:")
+    add_label(content, "Live Preview", 20, 288, 100, 24)
+    target.model_colors_editor_preview = VirtualLedView.alloc().initWithFrame_(
+        ((136, 286), (220, 28))
+    )
+    target.model_colors_editor_preview.setCompactPreview_(True)
+    content.addSubview_(target.model_colors_editor_preview)
+    target.model_colors_editor_status = add_label(
+        content,
+        "Shows active model sequence",
+        368,
+        288,
+        252,
+        22,
+    )
+    target.model_colors_editor_status.setTextColor_(NSColor.secondaryLabelColor())
+    add_label(
+        content,
+        "Model families JSON (order sets sequence when multiple models work):",
+        20,
+        254,
+        600,
+        22,
+    )
+    target.model_colors_editor_families = add_text_view(
+        content,
+        "",
+        20,
+        66,
+        600,
+        182,
+    )
+    target.model_colors_editor_families.setDelegate_(target)
+    add_button(
+        content,
+        "Reset Defaults",
+        20,
+        20,
+        130,
+        30,
+        target,
+        "resetModelColorsDefaults:",
+    )
+    add_button(
+        content,
+        "Cancel",
+        420,
+        20,
+        90,
+        30,
+        target,
+        "cancelModelColorsEditor:",
+    )
+    add_button(
+        content,
+        "Save",
+        520,
+        20,
+        100,
+        30,
+        target,
+        "saveModelColorsEditor:",
     )
     return window
 

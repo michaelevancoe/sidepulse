@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .model_colors import extract_model_from_payload, model_from_antigravity_transcript
 from .providers import ANTIGRAVITY_EVENTS
 
 
@@ -43,4 +44,9 @@ def normalize_payload(event: str | None, raw: dict[str, Any]) -> dict[str, Any] 
             payload["hook_event_name"] = "Interrupt"
         elif raw.get("fullyIdle") is False:
             payload["sidepulse_status"] = "working"
+    model = extract_model_from_payload(raw) or model_from_antigravity_transcript(
+        raw.get("transcriptPath")
+    )
+    if model:
+        payload["model"] = model
     return payload

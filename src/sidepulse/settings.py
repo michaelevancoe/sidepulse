@@ -10,6 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from .battery import DEFAULT_POWER_CHANGE_PREVIEW_SECONDS
+from .model_colors import (
+    DEFAULT_MODEL_CYCLE_SECONDS,
+    ModelColorFamily,
+    ModelColorSettings,
+    default_model_color_families,
+    normalize_model_cycle_seconds,
+)
 from .models import AgentMode
 from .session_actions import SESSION_OPEN_CHOICES, SESSION_OPEN_TERMINAL, is_t3_origin
 
@@ -575,6 +582,7 @@ class AgentMonitorSettings:
     phone_session_sync: dict[str, bool] = field(default_factory=dict)
     antigravity_access_explained: bool = False
     dark_hours: DarkHours = field(default_factory=DarkHours)
+    model_colors: ModelColorSettings = field(default_factory=ModelColorSettings)
 
     def transcript_enabled(self, provider: str) -> bool:
         if provider == "codex":
@@ -1057,6 +1065,21 @@ class AgentMonitorSettings:
     def with_history_timeframe(self, seconds: float) -> "AgentMonitorSettings":
         return replace(self, history_timeframe_seconds=normalize_history_timeframe(seconds))
 
+    def with_model_colors(self, model_colors: ModelColorSettings) -> "AgentMonitorSettings":
+        return replace(self, model_colors=model_colors)
+
+    def with_model_colors_enabled(self, enabled: bool) -> "AgentMonitorSettings":
+        return replace(self, model_colors=replace(self.model_colors, enabled=bool(enabled)))
+
+    def with_model_color_cycle_seconds(self, seconds: float) -> "AgentMonitorSettings":
+        return replace(
+            self,
+            model_colors=replace(
+                self.model_colors,
+                cycle_seconds=normalize_model_cycle_seconds(seconds),
+            ),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "led_display": self.led_display,
@@ -1115,6 +1138,7 @@ class AgentMonitorSettings:
                 )
                 if profile_id not in AGENT_ANIMATION_BUILT_IN_PROFILE_IDS
             },
+            "model_colors": self.model_colors.to_dict(),
             "setup_screen_completed": self.setup_screen_completed,
         }
 
@@ -1296,6 +1320,7 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
                 data.get("history_timeframe_seconds", DEFAULT_HISTORY_TIMEFRAME_SECONDS),
             )
         ),
+        model_colors=ModelColorSettings.from_dict(data.get("model_colors")),
         setup_screen_completed=_bool_setting(data.get("setup_screen_completed"), False),
     )
 

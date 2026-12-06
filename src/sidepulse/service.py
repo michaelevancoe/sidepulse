@@ -10,7 +10,7 @@ import threading
 from .battery import program_for_battery
 from .daemon_runtime import DaemonRuntime
 from .device_writer import DeviceWriteError, write_led_program, normalize_led_text, validate_led_text
-from .led_status import apply_brightness, led_count_for_target, program_for_agent_mode
+from .led_status import apply_brightness, led_count_for_target, program_for_agent_mode, program_for_agent_snapshot
 from .relay import (
     RelayConfig,
     listen_for_status_updates,
@@ -194,14 +194,13 @@ class SidePulseService:
                     brightness=settings.brightness_for_device(device_id),
                 )
             else:
-                animation = settings.agent_animation(mode)
                 try:
-                    program = program_for_agent_mode(
+                    program = program_for_agent_snapshot(
                         mode,
+                        getattr(snapshot, "statuses", ()),
+                        settings=settings,
                         led_count=led_count_for_target(candidate.target),
                         brightness=settings.brightness_for_device(device_id),
-                        animation_style=animation.style,
-                        custom_program=animation.custom_program,
                     )
                 except DeviceWriteError as exc:
                     self.output_errors[device_id] = str(exc)

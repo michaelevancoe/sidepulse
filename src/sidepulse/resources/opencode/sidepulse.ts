@@ -45,6 +45,7 @@ type Tracked = {
   waiting: Map<string, Waiting>
   title?: string
   cwd?: string
+  model?: string
 }
 
 type SessionInfo = {
@@ -52,6 +53,8 @@ type SessionInfo = {
   parentID?: string
   title?: string
   location?: { directory?: string }
+  model?: unknown
+  modelID?: unknown
 }
 
 type Event = { id: string; type: string; data: any }
@@ -76,6 +79,17 @@ function clip(text: string | undefined): string | undefined {
   const value = text?.toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim()
   if (!value) return undefined
   return value.length > MAX_MESSAGE_CHARS ? value.slice(0, MAX_MESSAGE_CHARS - 1).toWellFormed() + "…" : value
+}
+
+function modelOf(value: unknown): string | undefined {
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>
+    return modelOf(obj.modelID ?? obj.modelId ?? obj.model ?? obj.id)
+  }
+  if (typeof value !== "string") return undefined
+  const cleaned = value.toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]+/g, "").trim()
+  if (!cleaned || Buffer.byteLength(cleaned) > 128) return undefined
+  return cleaned
 }
 
 function statusTitle(title: string): string {
@@ -141,6 +155,7 @@ function createSidePulse(
     }
     entry.title = clip(root.title) ?? entry.title
     entry.cwd = root.location?.directory ?? entry.cwd
+    entry.model = modelOf(root.model ?? root.modelID) ?? entry.model
     return entry
   }
 
@@ -157,6 +172,7 @@ function createSidePulse(
       : event.type
     const context: Record<string, string> = { provider: "opencode", session_id: rootID, event_name: eventName }
     if (entry.cwd) context.cwd = entry.cwd
+    if (entry.model) context.model = entry.model
     if (entry.title) {
       context.title = statusTitle(entry.title)
       // OpenCode titles belong to the session, so SidePulse shows renames.
@@ -233,6 +249,8 @@ function createSidePulse(
     const replies = ["permission.replied", "form.replied", "form.cancelled"]
     if (replies.includes(event.type) && !tracked.has(root.id)) return
     const entry = session(root)
+    const eventModel = modelOf(data.model ?? data.modelID)
+    if (eventModel) entry.model = eventModel
     switch (event.type) {
       case "session.execution.started":
         if (!isRoot) return
