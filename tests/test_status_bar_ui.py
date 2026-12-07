@@ -17,6 +17,7 @@ type checker or import test would notice.
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import sys
@@ -2161,16 +2162,292 @@ class ModelColorsUITests(StatusBarTestCase):
         # Valid edit saves cleanly.
         self.target.model_colors_editor_fallback.setStringValue_("#123456")
         self.target.model_colors_editor_cycle_seconds.setStringValue_("3.0")
+        self.target.model_colors_editor_band_leds.setStringValue_("6")
         self.target.save_model_colors_editor()
         self.assertEqual(len(self.saved), 1)
         self.assertEqual(self.saved[-1].model_colors.fallback, ("#123456",))
         self.assertEqual(self.saved[-1].model_colors.cycle_seconds, 3.0)
+        self.assertEqual(self.saved[-1].model_colors.band_leds, 6)
 
         # Reset Defaults restores built-in values in the editor.
         self.target.show_model_colors_editor()
         self.target.reset_model_colors_editor_defaults()
         self.assertEqual(str(self.target.model_colors_editor_fallback.stringValue()), "#00E5FF")
         self.assertEqual(str(self.target.model_colors_editor_cycle_seconds.stringValue()), "2")
+        self.assertEqual(str(self.target.model_colors_editor_band_leds.stringValue()), "4")
+        self.assertEqual(int(self.target.model_colors_editor_band_stepper.integerValue()), 4)
+
+    def test_animations_tab_band_length_saves_clamps_steps_and_rejects_non_whole(self):
+        tabs = self.target.settings_fields["tabs"]
+        tabs.selectTabViewItemWithIdentifier_("animations")
+
+        band_field = self.target.settings_fields["model_colors_band_leds"]
+        band_stepper = self.target.settings_fields["model_colors_band_stepper"]
+        band_help = self.target.settings_fields["model_colors_band_help"]
+        self.assertEqual(str(band_field.stringValue()), "4")
+        self.assertEqual(int(band_stepper.integerValue()), 4)
+        self.assertIn("Band LEDs", str(band_help.stringValue()))
+
+        # Stepper increments/decrements and saves.
+        band_stepper.setIntegerValue_(6)
+        self.target.stepModelColorBandLeds_(band_stepper)
+        self.assertEqual(self.saved[-1].model_colors.band_leds, 6)
+        self.assertEqual(str(band_field.stringValue()), "6")
+
+        # Out-of-range whole numbers clamp into [1, 8].
+        for typed, expected in (("0", 1), ("-3", 1), ("12", 8)):
+            band_field.selectText_(None)
+            band_field.currentEditor().setString_(typed)
+            self.target.settings_window.makeFirstResponder_(None)
+            self.assertEqual(self.saved[-1].model_colors.band_leds, expected)
+            self.assertEqual(str(band_field.stringValue()), str(expected))
+            self.assertEqual(int(band_stepper.integerValue()), expected)
+
+        # Non-whole or non-numeric inputs are rejected without saving.
+        count_before = len(self.saved)
+        for bad in ("2.5", "abc", "nan"):
+            band_field.selectText_(None)
+            band_field.currentEditor().setString_(bad)
+            self.target.settings_window.makeFirstResponder_(None)
+            self.assertEqual(len(self.saved), count_before)
+
+    def test_preview_on_lights_start_stop_timeout_precedence_and_close_cleanup(self):
+        self.addCleanup(self.target.stop_model_preview_timer)
+        self.addCleanup(self.target.virtual_status_device.hide)
+        self.target.settings = AgentMonitorSettings().with_virtual_status_device(True)
+        self.target.last_snapshot = make_snapshot(statuses=())
+        self.target.refresh_settings_window()
+
+        tabs = self.target.settings_fields["tabs"]
+        tabs.selectTabViewItemWithIdentifier_("animations")
+
+        primary = self.target.settings_fields["model_colors_preview_primary"]
+        secondary = self.target.settings_fields["model_colors_preview_secondary"]
+        start_btn = self.target.settings_buttons["model_colors_preview_start"]
+        stop_btn = self.target.settings_buttons["model_colors_preview_stop"]
+        status_label = self.target.settings_fields["model_colors_preview_status"]
+        virtual = make_device("SidePulse Notch", device_id=sb.VIRTUAL_DEVICE_ID)
+
+        self.assertFalse(stop_btn.isEnabled())
+
+        # Select Claude + Gemini and press Preview.
+        for idx in range(primary.numberOfItems()):
+            if str(primary.itemAtIndex_(idx).representedObject()) == "claude":
+                primary.selectItemAtIndex_(idx)
+                break
+        for idx in range(secondary.numberOfItems()):
+            if str(secondary.itemAtIndex_(idx).representedObject()) == "gemini":
+                secondary.selectItemAtIndex_(idx)
+                break
+
+        daemon_calls = []
+
+        def fake_daemon(cmd, **_kw):
+            daemon_calls.append(cmd)
+            if cmd["type"] == "start_model_preview":
+                return {
+                    "ok": True,
+                    "model_preview": {
+                        "active": True,
+                        "id": len(daemon_calls),
+                        "label": cmd["label"],
+                        "remaining_seconds": 10.0,
+                        "end_reason": "",
+                    },
+                }
+            return {"ok": True, "stopped": True}
+
+        clock_now = [50.0]
+        with (
+            patch.object(sb, "daemon_command", side_effect=fake_daemon),
+            patch.object(self.target, "status_bar_devices", return_value=[virtual]),
+            patch.object(sb.time, "monotonic", side_effect=lambda: clock_now[0]),
+        ):
+            start_btn.performClick_(None)
+            self.assertEqual(self.saved, [])  # Preview does not persist anything.
+            self.assertEqual(daemon_calls[-1]["type"], "start_model_preview")
+            self.assertEqual(daemon_calls[-1]["duration_seconds"], 10.0)
+            self.assertIn("#D97757", daemon_calls[-1]["program_8"])
+            self.assertIn("#3186FF", daemon_calls[-1]["program_8"])
+            self.assertTrue(self.target.model_preview_active)
+            self.assertTrue(stop_btn.isEnabled())
+            self.assertIn("Previewing", str(status_label.stringValue()))
+            self.assertIn("#D97757", self.target.virtual_status_device.view.current_program)
+            self.assertIn("#3186FF", self.target.virtual_status_device.view.current_program)
+
+            # Live Working and Completed do not cancel preview on Notch.
+            for non_preempting in (AgentMode.WORKING, AgentMode.COMPLETED, AgentMode.IDLE_READY):
+                self.target.sync_virtual_status_device(non_preempting, None)
+                self.assertTrue(self.target.model_preview_active)
+                self.assertIn("#D97757", self.target.virtual_status_device.view.current_program)
+
+            # Stop ends preview early and restores Notch.
+            stop_btn.performClick_(None)
+            self.assertEqual(daemon_calls[-1]["type"], "stop_model_preview")
+            self.assertFalse(self.target.model_preview_active)
+            self.assertFalse(stop_btn.isEnabled())
+            self.assertIn("stopped", str(status_label.stringValue()).lower())
+            self.assertNotIn("#D97757", self.target.virtual_status_device.view.current_program)
+
+            # Timeout at 10s ends preview automatically and restores Notch.
+            start_btn.performClick_(None)
+            self.assertTrue(self.target.model_preview_active)
+            clock_now[0] += 10.1
+            self.target.tickModelColorsPreview_(None)
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "finished"})
+            self.assertIn("finished", str(status_label.stringValue()).lower())
+            self.assertNotIn("#D97757", self.target.virtual_status_device.view.current_program)
+
+            # Waiting for Input and Blocked/Error cancel preview permanently on Notch.
+            start_btn.performClick_(None)
+            self.assertTrue(self.target.model_preview_active)
+            self.target.sync_virtual_status_device(AgentMode.WAITING_FOR_INPUT, None)
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "attention"})
+            self.target.sync_virtual_status_device(AgentMode.IDLE_READY, None)
+            self.assertFalse(self.target.model_preview_active)
+
+            start_btn.performClick_(None)
+            self.assertTrue(self.target.model_preview_active)
+            self.target.sync_virtual_status_device(AgentMode.BLOCKED_ERROR, None)
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "attention"})
+
+            # Battery preview cancels preview permanently on Notch.
+            start_btn.performClick_(None)
+            self.assertTrue(self.target.model_preview_active)
+            self.target.battery_preview_until = clock_now[0] + 7.0
+            from sidepulse.battery import BatterySnapshot
+            self.target.sync_virtual_status_device(AgentMode.IDLE_READY, BatterySnapshot(percent=80))
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "battery"})
+            self.target.battery_preview_until = 0.0
+
+            # Dark Hours cancels preview permanently on Notch.
+            start_btn.performClick_(None)
+            self.assertTrue(self.target.model_preview_active)
+            from sidepulse.settings import DarkHours
+            self.target.settings = self.target.settings.__class__(
+                virtual_status_device_enabled=True,
+                dark_hours=DarkHours(enabled=True, start_minute=0, end_minute=0),
+            )
+            self.target.sync_virtual_status_device(AgentMode.IDLE_READY, None)
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "dark_hours"})
+            self.assertNotIn("#D97757", self.target.virtual_status_device.view.current_program)
+            self.target.settings = AgentMonitorSettings().with_virtual_status_device(True)
+
+            # Closing Settings stops an active preview; quitting SidePulse also stops an active preview.
+            start_btn.performClick_(None)
+            self.assertTrue(self.target.model_preview_active)
+            self.assertTrue(self.target.windowShouldClose_(self.target.settings_window))
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "closed"})
+
+            start_btn.performClick_(None)
+            self.assertTrue(self.target.model_preview_active)
+            with (
+                patch.object(sb.StatusBarController, "stop_status_icon_animation"),
+                patch.object(sb.StatusBarController, "stop_agent_animation_preview_timer"),
+                patch.object(sb.StatusBarController, "stop_event_server"),
+            ):
+                self.target.applicationWillTerminate_(None)
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "closed"})
+
+    def test_editor_unsaved_edits_preview_on_lights_and_cancel_stops(self):
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.stop_model_preview_timer)
+        self.target.show_model_colors_editor()
+        self.addCleanup(self.target.model_colors_editor_window.orderOut_, None)
+
+        # Unsaved custom family + band length=2 updates editor Live Preview and Preview on lights without saving.
+        unsaved_families = [
+            {
+                "id": "custom-band",
+                "name": "Custom Band",
+                "matches": ["custom-band"],
+                "palette": ["#AA1122", "#33BB44", "#5566CC"],
+            }
+        ]
+        self.target.model_colors_editor_families.setString_(json.dumps(unsaved_families))
+        self.target.model_colors_editor_band_leds.setStringValue_("2")
+        self.target.model_colors_editor_cycle_seconds.setStringValue_("1.5")
+        self.target.refresh_model_colors_editor_preview()
+
+        self.assertIn("2-LED band", str(self.target.model_colors_editor_status.stringValue()))
+        self.assertEqual(
+            self.target.model_colors_editor_preview.current_program.splitlines()[0],
+            "#AA1122 #33BB44",
+        )
+
+        daemon_calls = []
+        with patch.object(
+            sb,
+            "daemon_command",
+            side_effect=lambda cmd, **_kw: daemon_calls.append(cmd) or {"ok": True},
+        ):
+            self.target.model_colors_editor_preview_start.performClick_(None)
+            self.assertEqual(self.saved, [])
+            self.assertEqual(daemon_calls[-1]["type"], "start_model_preview")
+            self.assertEqual(
+                daemon_calls[-1]["program_8"].splitlines(),
+                ["#AA1122 #33BB44", "roll 1500ms linear", "repeat"],
+            )
+            self.assertTrue(self.target.model_preview_active)
+
+            # Cancel closes editor and stops the editor-started preview without saving.
+            self.target.cancelModelColorsEditor_(None)
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "closed"})
+            self.assertEqual(self.saved, [])
+
+    def test_animations_tab_and_model_colors_editor_layout_and_light_dark_appearances(self):
+        from AppKit import NSAppearance
+
+        def assert_no_sibling_overlap(container):
+            frames = []
+            for view in container.subviews():
+                f = view.frame()
+                self.assertGreaterEqual(f.origin.x, 0)
+                self.assertGreaterEqual(f.origin.y, 0)
+                self.assertLessEqual(f.origin.x + f.size.width, container.frame().size.width)
+                self.assertLessEqual(f.origin.y + f.size.height, container.frame().size.height)
+                # Ignore 1pt horizontal separators against tight labels if any, require >0 intersection area.
+                for other_view, of in frames:
+                    x_overlap = min(f.origin.x + f.size.width, of.origin.x + of.size.width) - max(f.origin.x, of.origin.x)
+                    y_overlap = min(f.origin.y + f.size.height, of.origin.y + of.size.height) - max(f.origin.y, of.origin.y)
+                    if x_overlap > 1.0 and y_overlap > 1.0:
+                        self.fail(f"Overlapping subviews in {container}: {view} ({f}) vs {other_view} ({of})")
+                frames.append((view, f))
+
+        tabs = self.target.settings_fields["tabs"]
+        tabs.selectTabViewItemWithIdentifier_("animations")
+        animations_view = tabs.selectedTabViewItem().view()
+        assert_no_sibling_overlap(animations_view)
+
+        self.target.show_model_colors_editor()
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.model_colors_editor_window.orderOut_, None)
+        editor_content = self.target.model_colors_editor_window.contentView()
+        assert_no_sibling_overlap(editor_content)
+
+        # Render in both Light (Aqua) and Dark (DarkAqua) appearances headlessly.
+        for appearance_name in (sb.NSAppearanceNameAqua, sb.NSAppearanceNameDarkAqua):
+            appearance = NSAppearance.appearanceNamed_(appearance_name)
+            self.assertIsNotNone(appearance)
+            for window, view in (
+                (self.target.settings_window, animations_view),
+                (self.target.model_colors_editor_window, editor_content),
+            ):
+                window.setAppearance_(appearance)
+                bounds = view.bounds()
+                rep = view.bitmapImageRepForCachingDisplayInRect_(bounds)
+                self.assertIsNotNone(rep)
+                view.cacheDisplayInRect_toBitmapImageRep_(bounds, rep)
+                self.assertGreater(rep.pixelsWide(), 0)
+                self.assertGreater(rep.pixelsHigh(), 0)
 
 
 if __name__ == "__main__":

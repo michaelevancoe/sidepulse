@@ -11,10 +11,12 @@ from typing import Any
 
 from .battery import DEFAULT_POWER_CHANGE_PREVIEW_SECONDS
 from .model_colors import (
+    DEFAULT_MODEL_BAND_LEDS,
     DEFAULT_MODEL_CYCLE_SECONDS,
     ModelColorFamily,
     ModelColorSettings,
     default_model_color_families,
+    normalize_model_band_leds,
     normalize_model_cycle_seconds,
 )
 from .models import AgentMode
@@ -1077,6 +1079,15 @@ class AgentMonitorSettings:
             model_colors=replace(
                 self.model_colors,
                 cycle_seconds=normalize_model_cycle_seconds(seconds),
+            ),
+        )
+
+    def with_model_color_band_leds(self, band_leds: int) -> "AgentMonitorSettings":
+        return replace(
+            self,
+            model_colors=replace(
+                self.model_colors,
+                band_leds=normalize_model_band_leds(band_leds),
             ),
         )
 

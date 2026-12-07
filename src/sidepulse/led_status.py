@@ -241,6 +241,7 @@ def program_for_agent_snapshot(
             (settings.model_colors.fallback_family(),),
             led_count=led_count,
             cycle_seconds=settings.model_colors.cycle_seconds,
+            band_leds=settings.model_colors.band_leds,
             brightness=brightness,
         )
 
@@ -248,6 +249,7 @@ def program_for_agent_snapshot(
         families,
         led_count=led_count,
         cycle_seconds=settings.model_colors.cycle_seconds,
+        band_leds=settings.model_colors.band_leds,
         brightness=brightness,
     )
 
