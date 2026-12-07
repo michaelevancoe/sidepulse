@@ -317,6 +317,9 @@ class DaemonRuntime:
         self.sync_closed_lid_awake()
         if previous is None or previous == closed:
             return
+        cancel = getattr(self.service, "cancel_model_preview", None)
+        if callable(cancel):
+            cancel("lid")
         kind = LID_ANIMATION_CLOSED if closed else LID_ANIMATION_OPEN
         if closed:
             if not self.should_run_lid_close_animation():

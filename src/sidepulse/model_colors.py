@@ -17,6 +17,15 @@ from .models import AgentMode, AgentStatus
 DEFAULT_MODEL_CYCLE_SECONDS = 2.0
 MIN_MODEL_CYCLE_SECONDS = 0.5
 MAX_MODEL_CYCLE_SECONDS = 30.0
+DEFAULT_MODEL_BAND_LEDS = 4
+MIN_MODEL_BAND_LEDS = 1
+MAX_MODEL_BAND_LEDS = 8
+DEFAULT_MODEL_PREVIEW_SECONDS = 10.0
+MAX_MODEL_PREVIEW_SECONDS = 60.0
+MODEL_BAND_HELP_TEXT = (
+    "Band LEDs stay lit while the rest stay off. Short bands use the first N palette "
+    "colors; longer bands spread evenly (e.g. A A B B)."
+)
 DEFAULT_FALLBACK_PALETTE = ("#00E5FF",)
 FALLBACK_MODEL_FAMILY_ID = "fallback"
 FALLBACK_MODEL_FAMILY_NAME = "Fallback"
@@ -107,6 +116,20 @@ def normalize_model_cycle_seconds(value: object) -> float:
         if candidate == candidate and abs(candidate) != float("inf"):
             return max(MIN_MODEL_CYCLE_SECONDS, min(MAX_MODEL_CYCLE_SECONDS, candidate))
     return DEFAULT_MODEL_CYCLE_SECONDS
+
+
+def normalize_model_band_leds(
+    value: object,
+    *,
+    max_leds: int = MAX_MODEL_BAND_LEDS,
+) -> int:
+    """Clamp the traveling band length into [1, max_leds]."""
+    upper = max(MIN_MODEL_BAND_LEDS, min(MAX_MODEL_BAND_LEDS, int(max_leds)))
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        candidate = float(value)
+        if candidate == candidate and abs(candidate) != float("inf"):
+            return max(MIN_MODEL_BAND_LEDS, min(upper, int(round(candidate))))
+    return min(upper, DEFAULT_MODEL_BAND_LEDS)
 
 
 def _clean_match_patterns(value: object) -> tuple[str, ...]:
@@ -238,6 +261,7 @@ class ModelColorSettings:
 
     enabled: bool = True
     cycle_seconds: float = DEFAULT_MODEL_CYCLE_SECONDS
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS
     fallback: tuple[str, ...] = DEFAULT_FALLBACK_PALETTE
     families: tuple[ModelColorFamily, ...] = field(default_factory=default_model_color_families)
 
@@ -273,6 +297,7 @@ class ModelColorSettings:
         return {
             "enabled": self.enabled,
             "cycle_seconds": self.cycle_seconds,
+            "band_leds": self.band_leds,
             "fallback": list(self.fallback),
             "families": [family.to_dict() for family in self.families],
         }
@@ -284,6 +309,7 @@ class ModelColorSettings:
         raw_enabled = data.get("enabled")
         enabled = raw_enabled if isinstance(raw_enabled, bool) else True
         cycle_seconds = normalize_model_cycle_seconds(data.get("cycle_seconds"))
+        band_leds = normalize_model_band_leds(data.get("band_leds"))
         fallback = normalize_palette(data.get("fallback")) or DEFAULT_FALLBACK_PALETTE
 
         if "families" not in data:
@@ -294,6 +320,7 @@ class ModelColorSettings:
         return cls(
             enabled=enabled,
             cycle_seconds=cycle_seconds,
+            band_leds=band_leds,
             fallback=fallback,
             families=families,
         )
@@ -322,6 +349,7 @@ def parse_model_colors_editor_input(
     *,
     enabled: bool,
     cycle_text: str,
+    band_leds_text: str | int | None = None,
     fallback_text: str,
     families_json: str,
 ) -> ModelColorSettings:
@@ -341,6 +369,19 @@ def parse_model_colors_editor_input(
                 f"Cycle length must be between {MIN_MODEL_CYCLE_SECONDS:g} and {MAX_MODEL_CYCLE_SECONDS:g} seconds."
             )
         cycle_seconds = cycle_value
+
+    if band_leds_text is None:
+        band_leds = DEFAULT_MODEL_BAND_LEDS
+    else:
+        band_raw = str(band_leds_text).strip()
+        if not band_raw:
+            band_leds = DEFAULT_MODEL_BAND_LEDS
+        elif re.fullmatch(r"[+-]?\d+", band_raw) is None:
+            raise ValueError(
+                f"Band length must be a whole number from {MIN_MODEL_BAND_LEDS} to {MAX_MODEL_BAND_LEDS} LEDs."
+            )
+        else:
+            band_leds = normalize_model_band_leds(int(band_raw))
 
     fallback_tokens = [part for part in re.split(r"[\s,]+", str(fallback_text).strip()) if part]
     if not fallback_tokens:
@@ -405,6 +446,7 @@ def parse_model_colors_editor_input(
     return ModelColorSettings(
         enabled=bool(enabled),
         cycle_seconds=cycle_seconds,
+        band_leds=band_leds,
         fallback=tuple(fallback_colors),
         families=tuple(families),
     )
@@ -520,39 +562,54 @@ def model_from_antigravity_transcript(transcript_path: object) -> str | None:
     return None
 
 
-def _eight_led_roll_palette(palette: Sequence[str], *, max_slots: int = 8) -> list[str]:
+def _band_colors(
+    palette: Sequence[str],
+    *,
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS,
+    max_leds: int = MAX_MODEL_BAND_LEDS,
+) -> list[str]:
+    """Map a palette onto a contiguous band of N LEDs.
+
+    - Monochrome palette: repeat the single color N times.
+    - N < len(palette): take the first N colors in palette order.
+    - N == len(palette): use the palette 1:1 in order.
+    - N > len(palette): spread the palette evenly across N contiguous slots.
+    """
     colors = [color for color in palette if color] or list(DEFAULT_FALLBACK_PALETTE)
-    slot_limit = max(2, min(8, int(max_slots)))
+    band = normalize_model_band_leds(band_leds, max_leds=max_leds)
     if len(set(colors)) == 1:
-        return [colors[0]] * min(3, slot_limit)
-    if len(colors) == 2:
-        if slot_limit >= 8:
-            return [colors[0], colors[0], colors[1], colors[1], colors[0], colors[0], colors[1], colors[1]]
-        if slot_limit >= 4:
-            return [colors[0], colors[0], colors[1], colors[1]]
-        return [colors[0], colors[1]]
-    if len(colors) == 3:
-        if slot_limit >= 8:
-            return [colors[(index * len(colors)) // 8] for index in range(8)]
-        if slot_limit >= 3:
-            return [colors[0], colors[1], colors[2]]
-        return [colors[0], colors[1]]
-    if len(colors) == 4:
-        if slot_limit >= 8:
-            return [colors[0], colors[0], colors[1], colors[1], colors[2], colors[2], colors[3], colors[3]]
-        if slot_limit >= 4:
-            return [colors[0], colors[1], colors[2], colors[3]]
-        return list(colors[:slot_limit])
-    if slot_limit >= 8:
-        if len(colors) <= 8:
-            return [colors[(index * len(colors)) // 8] for index in range(8)]
-        return list(colors[:8])
-    return list(colors[:slot_limit])
+        return [colors[0]] * band
+    if band < len(colors):
+        return list(colors[:band])
+    if band == len(colors):
+        return list(colors)
+    return [colors[(index * len(colors)) // band] for index in range(band)]
 
 
-def _two_led_pairs(palette: Sequence[str]) -> list[tuple[str, str]]:
+def _eight_led_band_tokens(
+    palette: Sequence[str],
+    *,
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS,
+) -> list[str]:
+    """Return positional color tokens for an 8-LED ring with trailing LEDs off.
+
+    In LEDS.LED, a single hex color sets all LEDs while 2+ tokens assign by
+    position and turn remaining LEDs off, so N=1 appends an explicit #000000.
+    """
+    band = _band_colors(palette, band_leds=band_leds, max_leds=MAX_MODEL_BAND_LEDS)
+    if len(band) == 1:
+        return [band[0], "#000000"]
+    return band
+
+
+def _two_led_pairs(
+    palette: Sequence[str],
+    *,
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS,
+) -> list[tuple[str, str]]:
     colors = [color for color in palette if color][:8] or list(DEFAULT_FALLBACK_PALETTE)
-    if len(set(colors)) == 1:
+    band = normalize_model_band_leds(band_leds, max_leds=2)
+    if band == 1 or len(set(colors)) == 1:
         return [(colors[0], "#000000")]
     if len(colors) == 2:
         return [(colors[0], colors[1])]
@@ -562,19 +619,36 @@ def _two_led_pairs(palette: Sequence[str]) -> list[tuple[str, str]]:
     ]
 
 
-def _single_family_eight_led_body(palette: Sequence[str], cycle_ms: int) -> str:
-    slots = _eight_led_roll_palette(palette, max_slots=8)
+def _single_family_eight_led_body(
+    palette: Sequence[str],
+    cycle_ms: int,
+    *,
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS,
+) -> str:
+    tokens = _eight_led_band_tokens(palette, band_leds=band_leds)
     return "\n".join(
         [
-            " ".join(slots),
+            " ".join(tokens),
             f"roll {cycle_ms}ms linear",
             "repeat",
         ]
     )
 
 
-def _multi_family_eight_led_body(families: Sequence[ModelColorFamily], cycle_ms: int) -> str:
-    def render(items: Sequence[ModelColorFamily], *, include_off: bool, max_slots: int) -> str:
+def _multi_family_eight_led_body(
+    families: Sequence[ModelColorFamily],
+    cycle_ms: int,
+    *,
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS,
+) -> str:
+    target_band = normalize_model_band_leds(band_leds, max_leds=MAX_MODEL_BAND_LEDS)
+
+    def render(
+        items: Sequence[ModelColorFamily],
+        *,
+        include_off: bool,
+        effective_band: int,
+    ) -> str:
         lines: list[str] = []
         if include_off:
             off_ms = max(50, min(160, round(cycle_ms * 0.08)))
@@ -585,12 +659,12 @@ def _multi_family_eight_led_body(families: Sequence[ModelColorFamily], cycle_ms:
             fade_ms = 0
             roll_ms = max(200, cycle_ms)
         for family in items:
-            slots = _eight_led_roll_palette(family.palette, max_slots=max_slots)
+            tokens = _eight_led_band_tokens(family.palette, band_leds=effective_band)
             if include_off:
                 lines.append(f"off {off_ms}ms cosine")
-                lines.append(f"{' '.join(slots)} {fade_ms}ms cosine")
+                lines.append(f"{' '.join(tokens)} {fade_ms}ms cosine")
             else:
-                lines.append(" ".join(slots))
+                lines.append(" ".join(tokens))
             lines.append(f"roll {roll_ms}ms linear")
         lines.append("repeat")
         return "\n".join(lines)
@@ -599,26 +673,39 @@ def _multi_family_eight_led_body(families: Sequence[ModelColorFamily], cycle_ms:
     max_body_bytes = MAX_LED_BYTES - 16
     max_body_lines = MAX_LED_LINES - 1
 
+    variants: list[tuple[bool, int]] = []
+    seen_variants: set[tuple[bool, int]] = set()
+    for band_cap in (target_band, 4, 2, 1):
+        if band_cap > target_band:
+            continue
+        for include_off in (True, False):
+            pair = (include_off, band_cap)
+            if pair not in seen_variants:
+                seen_variants.add(pair)
+                variants.append(pair)
+
     for limit in range(len(families), 0, -1):
-        for include_off, max_slots in (
-            (True, 8),
-            (True, 4),
-            (True, 2),
-            (False, 8),
-            (False, 4),
-            (False, 2),
-        ):
-            candidate = render(families[:limit], include_off=include_off, max_slots=max_slots)
+        for include_off, effective_band in variants:
+            candidate = render(
+                families[:limit],
+                include_off=include_off,
+                effective_band=effective_band,
+            )
             if (
                 len(candidate.encode("utf-8")) <= max_body_bytes
                 and len(candidate.splitlines()) <= max_body_lines
             ):
                 return candidate
-    return render(families[:1], include_off=False, max_slots=2)
+    return render(families[:1], include_off=False, effective_band=min(target_band, 2))
 
 
-def _single_family_two_led_body(palette: Sequence[str], cycle_ms: int) -> str:
-    pairs = _two_led_pairs(palette)
+def _single_family_two_led_body(
+    palette: Sequence[str],
+    cycle_ms: int,
+    *,
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS,
+) -> str:
+    pairs = _two_led_pairs(palette, band_leds=band_leds)
     roll_ms = max(80, cycle_ms // len(pairs))
     lines: list[str] = []
     for left, right in pairs:
@@ -628,7 +715,12 @@ def _single_family_two_led_body(palette: Sequence[str], cycle_ms: int) -> str:
     return "\n".join(lines)
 
 
-def _multi_family_two_led_body(families: Sequence[ModelColorFamily], cycle_ms: int) -> str:
+def _multi_family_two_led_body(
+    families: Sequence[ModelColorFamily],
+    cycle_ms: int,
+    *,
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS,
+) -> str:
     def render(
         items: Sequence[ModelColorFamily],
         *,
@@ -645,7 +737,7 @@ def _multi_family_two_led_body(families: Sequence[ModelColorFamily], cycle_ms: i
             fade_ms = 0
             switch_ms = 0
         for family in items:
-            pairs = _two_led_pairs(family.palette)[:max_pairs]
+            pairs = _two_led_pairs(family.palette, band_leds=band_leds)[:max_pairs]
             if include_off:
                 lines.append(f"off {off_ms}ms cosine")
                 total_roll_ms = max(
@@ -694,6 +786,7 @@ def working_model_program(
     *,
     led_count: int = 8,
     cycle_seconds: float = DEFAULT_MODEL_CYCLE_SECONDS,
+    band_leds: int = DEFAULT_MODEL_BAND_LEDS,
     brightness: int | float = 255,
 ) -> str:
     """Build a hardware-valid LEDS.LED working program for 1+ model families."""
@@ -707,6 +800,7 @@ def working_model_program(
             int(round(normalize_model_cycle_seconds(cycle_seconds) * 1000)),
         ),
     )
+    band = normalize_model_band_leds(band_leds, max_leds=count)
 
     unique_families: list[ModelColorFamily] = []
     seen_ids: set[str] = set()
@@ -727,13 +821,29 @@ def working_model_program(
 
     if count == 2:
         if len(unique_families) == 1:
-            body = _single_family_two_led_body(unique_families[0].palette, cycle_ms)
+            body = _single_family_two_led_body(
+                unique_families[0].palette,
+                cycle_ms,
+                band_leds=band,
+            )
         else:
-            body = _multi_family_two_led_body(unique_families, cycle_ms)
+            body = _multi_family_two_led_body(
+                unique_families,
+                cycle_ms,
+                band_leds=band,
+            )
     elif len(unique_families) == 1:
-        body = _single_family_eight_led_body(unique_families[0].palette, cycle_ms)
+        body = _single_family_eight_led_body(
+            unique_families[0].palette,
+            cycle_ms,
+            band_leds=band,
+        )
     else:
-        body = _multi_family_eight_led_body(unique_families, cycle_ms)
+        body = _multi_family_eight_led_body(
+            unique_families,
+            cycle_ms,
+            band_leds=band,
+        )
 
     program = apply_brightness(body, brightness)
     try:

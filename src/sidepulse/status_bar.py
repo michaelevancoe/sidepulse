@@ -58,7 +58,9 @@ try:
         NSScrollView,
         NSSavePanel,
         NSSlider,
+        NSStepper,
         NSStatusBar,
+        NSLineBreakByWordWrapping,
         NSTabView,
         NSTabViewItem,
         NSTextField,
@@ -196,10 +198,18 @@ from .session_actions import (
 )
 from .text_utils import truncate_text
 from .model_colors import (
+    DEFAULT_MODEL_BAND_LEDS,
     DEFAULT_MODEL_CYCLE_SECONDS,
+    DEFAULT_MODEL_PREVIEW_SECONDS,
+    FALLBACK_MODEL_FAMILY_ID,
+    MAX_MODEL_BAND_LEDS,
     MAX_MODEL_CYCLE_SECONDS,
+    MIN_MODEL_BAND_LEDS,
     MIN_MODEL_CYCLE_SECONDS,
+    MODEL_BAND_HELP_TEXT,
+    ModelColorFamily,
     ModelColorSettings,
+    normalize_model_band_leds,
     parse_model_colors_editor_input,
     working_model_program,
 )
@@ -421,7 +431,7 @@ SETTINGS_WINDOW_WIDTH = 680
 SETTINGS_WINDOW_HEIGHT = 560
 SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 80
 SETTINGS_ANIMATIONS_WINDOW_WIDTH = 720
-SETTINGS_ANIMATIONS_WINDOW_HEIGHT = 500
+SETTINGS_ANIMATIONS_WINDOW_HEIGHT = 608
 SETTINGS_TAB_Y = 44
 SETTINGS_TAB_TOP_MARGIN = 20
 STATUS_BAR_HISTORY_CHART_RECORD_LIMIT = 2400
@@ -429,6 +439,8 @@ STATUS_BAR_HISTORY_CHART_RECORD_LIMIT_PADDING = 300
 STATUS_BAR_HISTORY_CHART_RECORD_LIMIT_MULTIPLIER = 3.0
 AGENT_ANIMATION_DEVICE_PREVIEW_SECONDS = 3.0
 AGENT_ANIMATION_EDITOR_DEVICE_PREVIEW_SECONDS = 10.0
+MODEL_PREVIEW_TIMER_SECONDS = 0.5
+MODEL_PREVIEW_IDLE_TEXT = "Plays ~10s on Pro, Dot, and Notch without starting real agent sessions."
 AGENT_ANIMATION_PROFILE_CUSTOM = ""
 LID_ANIMATION_LABELS = {
     LID_ANIMATION_CLOSED: "Lid Closed",
@@ -565,10 +577,27 @@ class StatusBarController(NSObject):
         self.model_colors_editor_window = None
         self.model_colors_editor_enabled = None
         self.model_colors_editor_cycle_seconds = None
+        self.model_colors_editor_band_leds = None
+        self.model_colors_editor_band_stepper = None
+        self.model_colors_editor_band_help = None
         self.model_colors_editor_fallback = None
         self.model_colors_editor_families = None
         self.model_colors_editor_preview = None
         self.model_colors_editor_status = None
+        self.model_colors_editor_preview_primary = None
+        self.model_colors_editor_preview_secondary = None
+        self.model_colors_editor_preview_start = None
+        self.model_colors_editor_preview_stop = None
+        self.model_colors_editor_preview_lights_status = None
+        self.model_preview_active = False
+        self.model_preview_id = 0
+        self.model_preview_program_8 = None
+        self.model_preview_program_2 = None
+        self.model_preview_until = 0.0
+        self.model_preview_label = ""
+        self.model_preview_end_reason = ""
+        self.model_preview_source = ""
+        self.model_preview_timer = None
         self.selected_agent_animation_profile_id = (
             self.settings.matching_agent_animation_profile_id()
             or AGENT_ANIMATION_PROFILE_CUSTOM
@@ -666,6 +695,10 @@ class StatusBarController(NSObject):
         self.last_snapshot = snapshot
         self.refresh_t3_monitoring()
         battery_snapshot = self.read_battery_snapshot()
+        self.reconcile_model_preview_state(
+            mode=snapshot.aggregate.mode,
+            battery_snapshot=battery_snapshot,
+        )
         state = state_for_mode(snapshot.aggregate.mode)
         self.observe_connected_devices()
         self.check_firmware()
@@ -1192,6 +1225,43 @@ class StatusBarController(NSObject):
         self.save_model_color_cycle_from_field()
 
     @objc.IBAction
+    def saveModelColorBandLeds_(self, _sender):
+        self.save_model_color_band_leds_from_field()
+
+    @objc.IBAction
+    def stepModelColorBandLeds_(self, sender):
+        self.set_model_color_band_leds(int(round(sender.integerValue())))
+
+    @objc.IBAction
+    def selectModelColorsPreviewFamily_(self, _sender):
+        return
+
+    @objc.IBAction
+    def startModelColorsPreview_(self, _sender):
+        self.start_model_colors_preview(from_editor=False)
+
+    @objc.IBAction
+    def startModelColorsEditorPreview_(self, _sender):
+        self.start_model_colors_preview(from_editor=True)
+
+    @objc.IBAction
+    def stopModelColorsPreview_(self, _sender):
+        self.stop_model_colors_preview(reason="stopped", notify_daemon=True)
+
+    @objc.IBAction
+    def tickModelColorsPreview_(self, _timer):
+        self.reconcile_model_preview_state()
+
+    @objc.IBAction
+    def stepModelColorsEditorBandLeds_(self, sender):
+        if getattr(self, "model_colors_editor_band_leds", None) is not None:
+            set_field_value(
+                self.model_colors_editor_band_leds,
+                str(normalize_model_band_leds(int(round(sender.integerValue())))),
+            )
+        self.refresh_model_colors_editor_preview()
+
+    @objc.IBAction
     def showModelColorsEditor_(self, _sender):
         self.show_model_colors_editor()
 
@@ -1209,6 +1279,11 @@ class StatusBarController(NSObject):
 
     @objc.IBAction
     def cancelModelColorsEditor_(self, _sender):
+        if (
+            getattr(self, "model_preview_active", False)
+            and getattr(self, "model_preview_source", "") == "editor"
+        ):
+            self.stop_model_colors_preview(reason="closed", notify_daemon=True)
         if self.model_colors_editor_window is not None:
             self.model_colors_editor_window.orderOut_(None)
         self.refresh_settings_window()
@@ -1216,7 +1291,26 @@ class StatusBarController(NSObject):
     def windowShouldClose_(self, window):
         if window in (self.settings_window, getattr(self, "model_colors_editor_window", None)):
             window.makeFirstResponder_(None)
+        if getattr(self, "model_preview_active", False):
+            if window is self.settings_window:
+                self.stop_model_colors_preview(reason="closed", notify_daemon=True)
+            elif (
+                window is getattr(self, "model_colors_editor_window", None)
+                and getattr(self, "model_preview_source", "") == "editor"
+            ):
+                self.stop_model_colors_preview(reason="closed", notify_daemon=True)
         return True
+
+    def windowWillClose_(self, notification):
+        window = notification.object() if hasattr(notification, "object") else notification
+        if getattr(self, "model_preview_active", False):
+            if window is self.settings_window:
+                self.stop_model_colors_preview(reason="closed", notify_daemon=True)
+            elif (
+                window is getattr(self, "model_colors_editor_window", None)
+                and getattr(self, "model_preview_source", "") == "editor"
+            ):
+                self.stop_model_colors_preview(reason="closed", notify_daemon=True)
 
     def tabView_shouldSelectTabViewItem_(self, _tab_view, _tab_item):
         if self.settings_window is not None:
@@ -1332,6 +1426,9 @@ class StatusBarController(NSObject):
         if self.status_icon_renderer is not None:
             self.status_icon_renderer.close()
         self.stop_agent_animation_preview_timer()
+        if getattr(self, "model_preview_active", False):
+            self.stop_model_colors_preview(reason="closed", notify_daemon=True)
+        self.stop_model_preview_timer()
         self.stop_event_server()
 
     def set_status(self, state: StatusBarState) -> None:
@@ -1857,6 +1954,19 @@ class StatusBarController(NSObject):
             self.settings_fields.get("model_colors_cycle_seconds"),
             f"{self.settings.model_colors.cycle_seconds:g}",
         )
+        set_text_control_value(
+            self.settings_fields.get("model_colors_band_leds"),
+            str(self.settings.model_colors.band_leds),
+        )
+        band_stepper = self.settings_fields.get("model_colors_band_stepper")
+        if band_stepper is not None:
+            band_stepper.setIntegerValue_(self.settings.model_colors.band_leds)
+        refresh_model_preview_popups(
+            self.settings_fields.get("model_colors_preview_primary"),
+            self.settings_fields.get("model_colors_preview_secondary"),
+            self.settings.model_colors,
+        )
+        self.refresh_model_preview_controls()
         for mode_value in ANIMATION_UI_STATES:
             popup = self.settings_fields.get(f"agent_animation_{mode_value}")
             if popup is not None:
@@ -2845,6 +2955,7 @@ class StatusBarController(NSObject):
         sender = notification.object()
         if sender in (
             getattr(self, "model_colors_editor_cycle_seconds", None),
+            getattr(self, "model_colors_editor_band_leds", None),
             getattr(self, "model_colors_editor_fallback", None),
         ):
             self.refresh_model_colors_editor_preview()
@@ -2897,12 +3008,283 @@ class StatusBarController(NSObject):
         self.refresh_settings_window()
         self.refresh_(None)
 
+    def set_model_color_band_leds(self, band_leds: int) -> None:
+        normalized = normalize_model_band_leds(band_leds)
+        field = self.settings_fields.get("model_colors_band_leds")
+        stepper = self.settings_fields.get("model_colors_band_stepper")
+        if normalized == self.settings.model_colors.band_leds:
+            set_text_control_value(field, str(normalized))
+            if stepper is not None:
+                stepper.setIntegerValue_(normalized)
+            return
+        try:
+            settings = self.settings.with_model_color_band_leds(normalized)
+            save_settings(settings)
+            self.settings = settings
+        except Exception as exc:
+            self.set_settings_message(f"Could not save model color band length: {exc}")
+            self.settings = load_settings()
+            self.refresh_settings_window()
+            return
+
+        self.reset_led_controllers_for_display_change()
+        self.set_settings_message(f"Model color band saved ({normalized} LEDs).")
+        self.refresh_settings_window()
+        self.refresh_(None)
+
+    def save_model_color_band_leds_from_field(self) -> None:
+        raw = text_control_value(self.settings_fields.get("model_colors_band_leds")).strip()
+        if not raw:
+            band_leds = DEFAULT_MODEL_BAND_LEDS
+        elif re.fullmatch(r"[+-]?\d+", raw) is None:
+            self.set_settings_message(
+                f"Band length must be a whole number from {MIN_MODEL_BAND_LEDS} to {MAX_MODEL_BAND_LEDS} LEDs."
+            )
+            return
+        else:
+            band_leds = normalize_model_band_leds(int(raw))
+        self.set_model_color_band_leds(band_leds)
+
+    def start_model_preview_timer(self) -> None:
+        if getattr(self, "model_preview_timer", None) is not None:
+            return
+        self.model_preview_timer = schedule_status_bar_timer(
+            MODEL_PREVIEW_TIMER_SECONDS,
+            self,
+            "tickModelColorsPreview:",
+        )
+
+    def stop_model_preview_timer(self) -> None:
+        timer = getattr(self, "model_preview_timer", None)
+        if timer is not None:
+            timer.invalidate()
+            self.model_preview_timer = None
+
+    def _set_model_preview_status(self, text: str, *, error: bool = False) -> None:
+        color = NSColor.systemRedColor() if error else NSColor.secondaryLabelColor()
+        for field in (
+            self.settings_fields.get("model_colors_preview_status"),
+            getattr(self, "model_colors_editor_preview_lights_status", None),
+        ):
+            if field is not None:
+                field.setStringValue_(text)
+                field.setTextColor_(color)
+        stop_enabled = bool(getattr(self, "model_preview_active", False))
+        for button in (
+            self.settings_buttons.get("model_colors_preview_stop"),
+            getattr(self, "model_colors_editor_preview_stop", None),
+        ):
+            if button is not None:
+                button.setEnabled_(stop_enabled)
+
+    def refresh_model_preview_controls(self) -> None:
+        if getattr(self, "model_preview_active", False):
+            remaining = max(0, math.ceil(self.model_preview_until - time.monotonic()))
+            self._set_model_preview_status(
+                f"Previewing {self.model_preview_label} ({remaining}s left)…",
+                error=False,
+            )
+            return
+        end_reason = getattr(self, "model_preview_end_reason", "")
+        text = _model_preview_end_message(end_reason) if end_reason else MODEL_PREVIEW_IDLE_TEXT
+        self._set_model_preview_status(text, error=False)
+
+    def _clear_local_model_preview(self, reason: str) -> bool:
+        was_active = bool(getattr(self, "model_preview_active", False))
+        self.model_preview_active = False
+        self.model_preview_program_8 = None
+        self.model_preview_program_2 = None
+        self.model_preview_until = 0.0
+        self.model_preview_label = ""
+        self.model_preview_source = ""
+        if was_active or reason:
+            self.model_preview_end_reason = reason
+        self.stop_model_preview_timer()
+        self.refresh_model_preview_controls()
+        return was_active
+
+    def _battery_display_blocks_model_preview(self) -> bool:
+        if self.settings.led_display != LED_DISPLAY_BATTERY:
+            return False
+        if (
+            self.settings.virtual_status_device_enabled
+            and self.settings.display_for_device(VIRTUAL_DEVICE_ID) == LED_DISPLAY_AGENT
+        ):
+            return False
+        return not any(
+            device.connected and device.display == LED_DISPLAY_AGENT
+            for device in self.status_bar_devices(remember=False)
+        )
+
+    def reconcile_model_preview_state(
+        self,
+        *,
+        mode: AgentMode | None = None,
+        battery_snapshot: BatterySnapshot | None = None,
+        runtime: dict | None = None,
+    ) -> bool:
+        if not getattr(self, "model_preview_active", False):
+            return False
+        now = time.monotonic()
+        if runtime is None:
+            runtime = getattr(getattr(self, "monitor", None), "runtime", None)
+        if isinstance(runtime, dict) and "model_preview" in runtime:
+            daemon_preview = runtime.get("model_preview")
+            if (
+                isinstance(daemon_preview, dict)
+                and not daemon_preview.get("active")
+                and int(daemon_preview.get("id", 0) or 0) >= int(getattr(self, "model_preview_id", 0) or 0)
+            ):
+                reason = str(daemon_preview.get("end_reason") or "stopped")
+                self._clear_local_model_preview(reason)
+                return False
+        if mode is None and self.last_snapshot is not None:
+            mode = self.last_snapshot.aggregate.mode
+        if not self.leds_enabled:
+            self.stop_model_colors_preview(reason="outputs_disabled", notify_daemon=True, sync_notch=True)
+            return False
+        if self.settings.dark_hours.is_active():
+            self.stop_model_colors_preview(reason="dark_hours", notify_daemon=True, sync_notch=True)
+            return False
+        if mode in {AgentMode.WAITING_FOR_INPUT, AgentMode.BLOCKED_ERROR}:
+            self.stop_model_colors_preview(reason="attention", notify_daemon=True, sync_notch=True)
+            return False
+        if (
+            now < self.battery_preview_until
+            or self._battery_display_blocks_model_preview()
+        ):
+            self.stop_model_colors_preview(reason="battery", notify_daemon=True, sync_notch=True)
+            return False
+        if isinstance(runtime, dict) and (
+            runtime.get("lid_closed_led_hold_active")
+            or float(runtime.get("animation_until", 0.0) or 0.0) > now
+        ):
+            self.stop_model_colors_preview(reason="lid", notify_daemon=True, sync_notch=True)
+            return False
+        if now >= self.model_preview_until:
+            self.stop_model_colors_preview(reason="finished", notify_daemon=True, sync_notch=True)
+            return False
+        self.refresh_model_preview_controls()
+        return True
+
+    def start_model_colors_preview(self, *, from_editor: bool = False) -> None:
+        if not from_editor:
+            if self.settings_window is not None:
+                self.settings_window.makeFirstResponder_(None)
+            model_colors = self.settings.model_colors
+            primary_popup = self.settings_fields.get("model_colors_preview_primary")
+            secondary_popup = self.settings_fields.get("model_colors_preview_secondary")
+            source = "settings"
+        else:
+            try:
+                model_colors = self._model_colors_from_editor()
+            except Exception as exc:
+                self._set_model_preview_status(str(exc), error=True)
+                return
+            primary_popup = getattr(self, "model_colors_editor_preview_primary", None)
+            secondary_popup = getattr(self, "model_colors_editor_preview_secondary", None)
+            source = "editor"
+
+        families = _selected_model_preview_families(
+            model_colors,
+            primary_popup,
+            secondary_popup,
+        )
+        label = " + ".join(family.name for family in families)
+        try:
+            program_8 = working_model_program(
+                families,
+                led_count=8,
+                cycle_seconds=model_colors.cycle_seconds,
+                band_leds=model_colors.band_leds,
+            )
+            program_2 = working_model_program(
+                families,
+                led_count=2,
+                cycle_seconds=model_colors.cycle_seconds,
+                band_leds=model_colors.band_leds,
+            )
+            reply = daemon_command(
+                {
+                    "type": "start_model_preview",
+                    "program_8": program_8,
+                    "program_2": program_2,
+                    "duration_seconds": DEFAULT_MODEL_PREVIEW_SECONDS,
+                    "label": label,
+                },
+                timeout=5,
+            )
+        except Exception as exc:
+            self._set_model_preview_status(str(exc), error=True)
+            self.set_settings_message(f"Could not start preview: {exc}")
+            return
+
+        preview_info = reply.get("model_preview") if isinstance(reply, dict) else None
+        if isinstance(preview_info, dict):
+            preview_id = int(preview_info.get("id", self.model_preview_id + 1))
+            remaining = float(preview_info.get("remaining_seconds", DEFAULT_MODEL_PREVIEW_SECONDS))
+        else:
+            preview_id = self.model_preview_id + 1
+            remaining = DEFAULT_MODEL_PREVIEW_SECONDS
+        self.model_preview_active = True
+        self.model_preview_id = preview_id
+        self.model_preview_program_8 = program_8
+        self.model_preview_program_2 = program_2
+        self.model_preview_until = time.monotonic() + max(0.1, remaining)
+        self.model_preview_label = label
+        self.model_preview_end_reason = ""
+        self.model_preview_source = source
+        self.start_model_preview_timer()
+        self.refresh_model_preview_controls()
+        self.set_settings_message(
+            f"Previewing {label} on lights for {DEFAULT_MODEL_PREVIEW_SECONDS:g} seconds."
+        )
+        live_mode = (
+            self.last_snapshot.aggregate.mode
+            if self.last_snapshot is not None
+            else AgentMode.IDLE_READY
+        )
+        if self.leds_enabled:
+            self.sync_virtual_status_device(live_mode, self.last_battery_snapshot)
+
+    def stop_model_colors_preview(
+        self,
+        *,
+        reason: str = "stopped",
+        notify_daemon: bool = True,
+        sync_notch: bool = True,
+    ) -> None:
+        was_active = self._clear_local_model_preview(reason)
+        if notify_daemon:
+            try:
+                daemon_command(
+                    {"type": "stop_model_preview", "reason": reason},
+                    timeout=5,
+                )
+            except Exception as exc:
+                log_status_bar(f"stop model preview error: {exc}")
+        if was_active:
+            self.set_settings_message(_model_preview_end_message(reason))
+        if sync_notch and self.leds_enabled:
+            live_mode = (
+                self.last_snapshot.aggregate.mode
+                if self.last_snapshot is not None
+                else AgentMode.IDLE_READY
+            )
+            self.sync_virtual_status_device(live_mode, self.last_battery_snapshot)
+
     def _populate_model_colors_editor(self, model_colors: ModelColorSettings) -> None:
         set_checkbox_state(self.model_colors_editor_enabled, model_colors.enabled)
         set_field_value(
             self.model_colors_editor_cycle_seconds,
             f"{model_colors.cycle_seconds:g}",
         )
+        set_field_value(
+            getattr(self, "model_colors_editor_band_leds", None),
+            str(model_colors.band_leds),
+        )
+        if getattr(self, "model_colors_editor_band_stepper", None) is not None:
+            self.model_colors_editor_band_stepper.setIntegerValue_(model_colors.band_leds)
         set_field_value(
             self.model_colors_editor_fallback,
             ", ".join(model_colors.fallback),
@@ -2914,6 +3296,12 @@ class StatusBarController(NSObject):
                 indent=2,
             ),
         )
+        refresh_model_preview_popups(
+            getattr(self, "model_colors_editor_preview_primary", None),
+            getattr(self, "model_colors_editor_preview_secondary", None),
+            model_colors,
+        )
+        self.refresh_model_preview_controls()
         self.refresh_model_colors_editor_preview()
 
     def show_model_colors_editor(self) -> None:
@@ -2925,9 +3313,15 @@ class StatusBarController(NSObject):
         NSApp.activateIgnoringOtherApps_(True)
 
     def _model_colors_from_editor(self) -> ModelColorSettings:
+        band_field = getattr(self, "model_colors_editor_band_leds", None)
         return parse_model_colors_editor_input(
             enabled=checkbox_is_on(self.model_colors_editor_enabled),
             cycle_text=text_control_value(self.model_colors_editor_cycle_seconds),
+            band_leds_text=(
+                text_control_value(band_field)
+                if band_field is not None
+                else str(self.settings.model_colors.band_leds)
+            ),
             fallback_text=text_control_value(self.model_colors_editor_fallback),
             families_json=text_control_value(self.model_colors_editor_families),
         )
@@ -2939,6 +3333,13 @@ class StatusBarController(NSObject):
             return
         try:
             parsed = self._model_colors_from_editor()
+            if getattr(self, "model_colors_editor_band_stepper", None) is not None:
+                self.model_colors_editor_band_stepper.setIntegerValue_(parsed.band_leds)
+            refresh_model_preview_popups(
+                getattr(self, "model_colors_editor_preview_primary", None),
+                getattr(self, "model_colors_editor_preview_secondary", None),
+                parsed,
+            )
             if not parsed.enabled:
                 animation = self.settings.agent_animation(AgentMode.WORKING)
                 program = program_for_agent_mode(
@@ -2954,9 +3355,13 @@ class StatusBarController(NSObject):
                     families,
                     led_count=8,
                     cycle_seconds=parsed.cycle_seconds,
+                    band_leds=parsed.band_leds,
                 )
                 noun = "family" if len(families) == 1 else "families"
-                label = f"{len(families)} {noun} · {parsed.cycle_seconds:g}s / model"
+                label = (
+                    f"{len(families)} {noun} · {parsed.cycle_seconds:g}s / model "
+                    f"· {parsed.band_leds}-LED band"
+                )
             preview.setProgram_(program)
             if preview.wasm_error:
                 raise ValueError(preview.wasm_error)
@@ -3332,6 +3737,7 @@ class StatusBarController(NSObject):
         mode: AgentMode,
         battery_snapshot: BatterySnapshot | None,
     ) -> None:
+        self.reconcile_model_preview_state(mode=mode, battery_snapshot=battery_snapshot)
         if not SIDEPULSE_NOTCH_FEATURE_ENABLED:
             self.virtual_status_device.hide()
             return
@@ -3350,6 +3756,7 @@ class StatusBarController(NSObject):
         if display == LED_DISPLAY_CUSTOM:
             self.virtual_status_device.hide()
             return
+        dark_hours = self.settings.dark_hours.is_active()
         if display == LED_DISPLAY_BATTERY and battery_snapshot is not None:
             self.virtual_status_device.set_program(
                 program_for_battery(
@@ -3357,6 +3764,14 @@ class StatusBarController(NSObject):
                     led_count=8,
                     brightness=device.brightness,
                 )
+            )
+        elif (
+            getattr(self, "model_preview_active", False)
+            and getattr(self, "model_preview_program_8", None)
+            and not dark_hours
+        ):
+            self.virtual_status_device.set_program(
+                apply_brightness(self.model_preview_program_8, device.brightness)
             )
         else:
             try:
@@ -4721,18 +5136,18 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "toggleClaudeTranscripts:",
     )
 
-    add_label(agent_animations_tab, "Profile", 32, 360, 56, 24)
+    add_label(agent_animations_tab, "Profile", 32, 451, 56, 24)
     animation_profile = add_agent_animation_profile_popup(
         agent_animations_tab,
         88,
-        360,
+        451,
         target,
     )
     add_button(
         agent_animations_tab,
         "Save Profile…",
         288,
-        359,
+        450,
         112,
         28,
         target,
@@ -4742,7 +5157,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         agent_animations_tab,
         "Delete",
         408,
-        359,
+        450,
         82,
         28,
         target,
@@ -4762,7 +5177,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         agent_animations_tab,
         "Export JSON",
         32,
-        321,
+        412,
         110,
         28,
         target,
@@ -4772,7 +5187,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         agent_animations_tab,
         "Import JSON",
         150,
-        321,
+        412,
         110,
         28,
         target,
@@ -4782,20 +5197,20 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         agent_animations_tab,
         "Add Custom…",
         492,
-        321,
+        412,
         138,
         28,
         target,
         "addCustomAgentAnimation:",
     )
-    add_label(agent_animations_tab, "State", 24, 287, 178, 24)
-    add_label(agent_animations_tab, "Animation", 210, 287, 190, 24)
-    add_label(agent_animations_tab, "Live Preview", 410, 287, 90, 24)
-    add_label(agent_animations_tab, "Actions", 510, 287, 126, 24)
+    add_label(agent_animations_tab, "State", 24, 378, 178, 24)
+    add_label(agent_animations_tab, "Animation", 210, 378, 190, 24)
+    add_label(agent_animations_tab, "Live Preview", 410, 378, 90, 24)
+    add_label(agent_animations_tab, "Actions", 510, 378, 126, 24)
     animation_popups = {}
     animation_previews = {}
     for index, mode_value in enumerate(ANIMATION_UI_STATES):
-        row_y = 253 - index * 28
+        row_y = 344 - index * 28
         add_label(
             agent_animations_tab,
             ANIMATION_STATE_LABELS[mode_value],
@@ -4840,39 +5255,118 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         )
         edit_button.setRepresentedObject_(mode_value)
 
-    add_separator(agent_animations_tab, 24, 66, 612)
+    add_separator(agent_animations_tab, 24, 134, 612)
     model_colors_enabled = add_checkbox(
         agent_animations_tab,
         "Model-colored working",
         24,
-        24,
-        195,
+        100,
+        170,
         24,
         target,
         "toggleModelColors:",
     )
-    add_label(agent_animations_tab, "Cycle", 230, 25, 42, 22)
+    add_label(agent_animations_tab, "Cycle", 198, 101, 38, 22)
     model_colors_cycle = add_editable_field(
         agent_animations_tab,
         "",
-        274,
-        24,
-        54,
+        238,
+        100,
+        44,
         24,
     )
     model_colors_cycle.setTarget_(target)
     model_colors_cycle.setAction_("saveModelColorCycle:")
     model_colors_cycle.cell().setSendsActionOnEndEditing_(True)
-    add_label(agent_animations_tab, "s / model", 334, 25, 72, 22)
+    add_label(agent_animations_tab, "s", 286, 101, 14, 22)
+    add_label(agent_animations_tab, "Band", 308, 101, 36, 22)
+    model_colors_band_leds = add_editable_field(
+        agent_animations_tab,
+        "",
+        346,
+        100,
+        36,
+        24,
+    )
+    model_colors_band_leds.setTarget_(target)
+    model_colors_band_leds.setAction_("saveModelColorBandLeds:")
+    model_colors_band_leds.cell().setSendsActionOnEndEditing_(True)
+    model_colors_band_stepper = add_band_stepper(
+        agent_animations_tab,
+        384,
+        100,
+        target,
+        "stepModelColorBandLeds:",
+        target_settings.model_colors.band_leds,
+    )
+    add_label(agent_animations_tab, "LEDs (1–8)", 408, 101, 76, 22)
     add_button(
         agent_animations_tab,
         "Model Colors…",
         502,
-        22,
+        98,
         134,
         28,
         target,
         "showModelColorsEditor:",
+    )
+    model_colors_band_help = add_wrapping_label(
+        agent_animations_tab,
+        MODEL_BAND_HELP_TEXT,
+        24,
+        66,
+        612,
+        28,
+    )
+    add_label(agent_animations_tab, "Preview on lights", 24, 37, 114, 22)
+    model_colors_preview_primary = add_model_preview_popup(
+        agent_animations_tab,
+        140,
+        35,
+        150,
+        target,
+    )
+    add_label(agent_animations_tab, "+", 294, 37, 14, 22)
+    model_colors_preview_secondary = add_model_preview_popup(
+        agent_animations_tab,
+        310,
+        35,
+        150,
+        target,
+    )
+    refresh_model_preview_popups(
+        model_colors_preview_primary,
+        model_colors_preview_secondary,
+        target_settings.model_colors,
+    )
+    model_colors_preview_start = add_button(
+        agent_animations_tab,
+        "Preview",
+        470,
+        34,
+        82,
+        28,
+        target,
+        "startModelColorsPreview:",
+    )
+    model_colors_preview_stop = add_button(
+        agent_animations_tab,
+        "Stop",
+        558,
+        34,
+        78,
+        28,
+        target,
+        "stopModelColorsPreview:",
+    )
+    model_colors_preview_stop.setEnabled_(bool(getattr(target, "model_preview_active", False)))
+    model_colors_preview_status = add_wrapping_label(
+        agent_animations_tab,
+        MODEL_PREVIEW_IDLE_TEXT,
+        24,
+        10,
+        612,
+        18,
     )
 
     add_label(behavior_tab, "Agent List", 24, 398, 240, 24)
@@ -4997,6 +5491,12 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "status_history_chart": history_chart,
         "agent_animation_profile": animation_profile,
         "model_colors_cycle_seconds": model_colors_cycle,
+        "model_colors_band_leds": model_colors_band_leds,
+        "model_colors_band_stepper": model_colors_band_stepper,
+        "model_colors_band_help": model_colors_band_help,
+        "model_colors_preview_primary": model_colors_preview_primary,
+        "model_colors_preview_secondary": model_colors_preview_secondary,
+        "model_colors_preview_status": model_colors_preview_status,
         "message": message,
         "settings_path": settings_path,
         **{
@@ -5015,6 +5515,8 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "claude_transcripts": claude_transcripts,
         "battery_power_preview": battery_power_preview,
         "model_colors_enabled": model_colors_enabled,
+        "model_colors_preview_start": model_colors_preview_start,
+        "model_colors_preview_stop": model_colors_preview_stop,
         "delete_agent_animation_profile": delete_animation_profile,
     }
     return window
@@ -5113,8 +5615,8 @@ def build_agent_animation_editor_window(target: StatusBarController) -> NSWindow
 
 def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     install_standard_edit_menu()
-    width = 640
-    height = 440
+    width = 660
+    height = 540
     style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
     window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
         ((0, 0), (width, height)),
@@ -5127,44 +5629,74 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     window.setReleasedWhenClosed_(False)
     window.center()
     content = window.contentView()
+    target_settings = getattr(target, "settings", AgentMonitorSettings())
     target.model_colors_editor_enabled = add_checkbox(
         content,
         "Use model colors while working",
         20,
-        398,
+        498,
         260,
         24,
         target,
         "refreshModelColorsEditorPreview:",
     )
-    add_label(content, "Cycle per model", 20, 362, 110, 22)
+    add_label(content, "Cycle per model", 20, 462, 110, 22)
     target.model_colors_editor_cycle_seconds = add_editable_field(
         content,
         "",
         136,
-        360,
-        64,
+        460,
+        58,
         24,
     )
     target.model_colors_editor_cycle_seconds.setDelegate_(target)
     target.model_colors_editor_cycle_seconds.setTarget_(target)
     target.model_colors_editor_cycle_seconds.setAction_("refreshModelColorsEditorPreview:")
-    add_label(content, "seconds (0.5–30)", 208, 362, 140, 22)
-    add_label(content, "Fallback colors", 20, 326, 110, 22)
+    add_label(content, "s (0.5–30)", 200, 462, 72, 22)
+    add_label(content, "Band length", 300, 462, 82, 22)
+    target.model_colors_editor_band_leds = add_editable_field(
+        content,
+        "",
+        386,
+        460,
+        42,
+        24,
+    )
+    target.model_colors_editor_band_leds.setDelegate_(target)
+    target.model_colors_editor_band_leds.setTarget_(target)
+    target.model_colors_editor_band_leds.setAction_("refreshModelColorsEditorPreview:")
+    target.model_colors_editor_band_stepper = add_band_stepper(
+        content,
+        432,
+        460,
+        target,
+        "stepModelColorsEditorBandLeds:",
+        target_settings.model_colors.band_leds,
+    )
+    add_label(content, "LEDs (1–8)", 456, 462, 80, 22)
+    add_label(content, "Fallback colors", 20, 426, 110, 22)
     target.model_colors_editor_fallback = add_editable_field(
         content,
         "",
         136,
-        324,
+        424,
         220,
         24,
     )
     target.model_colors_editor_fallback.setDelegate_(target)
     target.model_colors_editor_fallback.setTarget_(target)
     target.model_colors_editor_fallback.setAction_("refreshModelColorsEditorPreview:")
-    add_label(content, "Live Preview", 20, 288, 100, 24)
+    target.model_colors_editor_band_help = add_wrapping_label(
+        content,
+        MODEL_BAND_HELP_TEXT,
+        20,
+        390,
+        620,
+        28,
+    )
+    add_label(content, "Live Preview", 20, 352, 100, 24)
     target.model_colors_editor_preview = VirtualLedView.alloc().initWithFrame_(
-        ((136, 286), (220, 28))
+        ((136, 350), (220, 28))
     )
     target.model_colors_editor_preview.setCompactPreview_(True)
     content.addSubview_(target.model_colors_editor_preview)
@@ -5172,17 +5704,69 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         "Shows active model sequence",
         368,
-        288,
-        252,
+        352,
+        272,
         22,
     )
     target.model_colors_editor_status.setTextColor_(NSColor.secondaryLabelColor())
+    add_label(content, "Preview on lights", 20, 317, 112, 22)
+    target.model_colors_editor_preview_primary = add_model_preview_popup(
+        content,
+        136,
+        315,
+        150,
+        target,
+    )
+    add_label(content, "+", 290, 317, 14, 22)
+    target.model_colors_editor_preview_secondary = add_model_preview_popup(
+        content,
+        306,
+        315,
+        150,
+        target,
+    )
+    refresh_model_preview_popups(
+        target.model_colors_editor_preview_primary,
+        target.model_colors_editor_preview_secondary,
+        target_settings.model_colors,
+    )
+    target.model_colors_editor_preview_start = add_button(
+        content,
+        "Preview",
+        466,
+        314,
+        84,
+        28,
+        target,
+        "startModelColorsEditorPreview:",
+    )
+    target.model_colors_editor_preview_stop = add_button(
+        content,
+        "Stop",
+        556,
+        314,
+        84,
+        28,
+        target,
+        "stopModelColorsPreview:",
+    )
+    target.model_colors_editor_preview_stop.setEnabled_(
+        bool(getattr(target, "model_preview_active", False))
+    )
+    target.model_colors_editor_preview_lights_status = add_wrapping_label(
+        content,
+        MODEL_PREVIEW_IDLE_TEXT,
+        136,
+        290,
+        504,
+        18,
+    )
     add_label(
         content,
         "Model families JSON (order sets sequence when multiple models work):",
         20,
-        254,
-        600,
+        262,
+        620,
         22,
     )
     target.model_colors_editor_families = add_text_view(
@@ -5190,8 +5774,8 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         "",
         20,
         66,
-        600,
-        182,
+        620,
+        190,
     )
     target.model_colors_editor_families.setDelegate_(target)
     add_button(
@@ -5207,7 +5791,7 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     add_button(
         content,
         "Cancel",
-        420,
+        440,
         20,
         90,
         30,
@@ -5217,7 +5801,7 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     add_button(
         content,
         "Save",
-        520,
+        540,
         20,
         100,
         30,
@@ -5383,6 +5967,37 @@ def add_label(parent, text: str, x: int, y: int, width: int, height: int):
     label.setSelectable_(False)
     parent.addSubview_(label)
     return label
+
+
+def add_wrapping_label(parent, text: str, x: int, y: int, width: int, height: int):
+    label = add_label(parent, text, x, y, width, height)
+    label.setFont_(NSFont.systemFontOfSize_(11.0))
+    label.setTextColor_(NSColor.secondaryLabelColor())
+    cell = label.cell()
+    if cell is not None:
+        cell.setWraps_(True)
+        cell.setLineBreakMode_(NSLineBreakByWordWrapping)
+    return label
+
+
+def add_band_stepper(
+    parent,
+    x: int,
+    y: int,
+    target: StatusBarController,
+    selector: str,
+    value: int,
+):
+    stepper = NSStepper.alloc().initWithFrame_(((x, y), (19, 24)))
+    stepper.setMinValue_(MIN_MODEL_BAND_LEDS)
+    stepper.setMaxValue_(MAX_MODEL_BAND_LEDS)
+    stepper.setIncrement_(1)
+    stepper.setValueWraps_(False)
+    stepper.setIntegerValue_(normalize_model_band_leds(value))
+    stepper.setTarget_(target)
+    stepper.setAction_(selector)
+    parent.addSubview_(stepper)
+    return stepper
 
 
 def add_button(
@@ -5589,6 +6204,118 @@ def refresh_agent_animation_profile_popup(
         if str(popup.itemAtIndex_(index).representedObject()) == selected:
             popup.selectItemAtIndex_(index)
             return
+
+
+def add_model_preview_popup(parent, x: int, y: int, width: int, target):
+    popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+        ((x, y), (width, 26)), False
+    )
+    popup.setTarget_(target)
+    popup.setAction_("selectModelColorsPreviewFamily:")
+    parent.addSubview_(popup)
+    return popup
+
+
+def refresh_model_preview_popups(
+    primary_popup,
+    secondary_popup,
+    model_colors: ModelColorSettings,
+) -> None:
+    entries: list[tuple[str, str]] = [
+        (family.family_id, family.name)
+        for family in model_colors.families
+    ]
+    entries.append((FALLBACK_MODEL_FAMILY_ID, "Fallback (Unknown model)"))
+
+    if primary_popup is not None:
+        prev_primary = None
+        if primary_popup.selectedItem() is not None:
+            rep = primary_popup.selectedItem().representedObject()
+            if rep is not None:
+                prev_primary = str(rep)
+        primary_popup.removeAllItems()
+        for family_id, title in entries:
+            primary_popup.addItemWithTitle_(title)
+            primary_popup.lastItem().setRepresentedObject_(family_id)
+        target_primary = (
+            prev_primary
+            if prev_primary is not None and any(fid == prev_primary for fid, _ in entries)
+            else entries[0][0]
+        )
+        for index in range(primary_popup.numberOfItems()):
+            if str(primary_popup.itemAtIndex_(index).representedObject()) == target_primary:
+                primary_popup.selectItemAtIndex_(index)
+                break
+
+    if secondary_popup is not None:
+        prev_secondary = None
+        if secondary_popup.selectedItem() is not None:
+            rep = secondary_popup.selectedItem().representedObject()
+            if rep is not None:
+                prev_secondary = str(rep)
+        secondary_entries = [("", "None (1 model)"), *entries]
+        secondary_popup.removeAllItems()
+        for family_id, title in secondary_entries:
+            secondary_popup.addItemWithTitle_(title)
+            secondary_popup.lastItem().setRepresentedObject_(family_id)
+        target_secondary = (
+            prev_secondary
+            if prev_secondary is not None and any(fid == prev_secondary for fid, _ in secondary_entries)
+            else ""
+        )
+        for index in range(secondary_popup.numberOfItems()):
+            if str(secondary_popup.itemAtIndex_(index).representedObject()) == target_secondary:
+                secondary_popup.selectItemAtIndex_(index)
+                break
+
+
+def _selected_model_preview_families(
+    model_colors: ModelColorSettings,
+    primary_popup,
+    secondary_popup,
+) -> tuple[ModelColorFamily, ...]:
+    by_id = {family.family_id: family for family in model_colors.families}
+    by_id[FALLBACK_MODEL_FAMILY_ID] = model_colors.fallback_family()
+
+    def resolve(popup, *, default_family: ModelColorFamily | None) -> ModelColorFamily | None:
+        if popup is None or popup.selectedItem() is None:
+            return default_family
+        rep = popup.selectedItem().representedObject()
+        family_id = str(rep) if rep is not None else ""
+        if not family_id:
+            return None
+        return by_id.get(family_id, default_family)
+
+    default_first = (
+        model_colors.families[0]
+        if model_colors.families
+        else model_colors.fallback_family()
+    )
+    first = resolve(primary_popup, default_family=default_first)
+    second = resolve(secondary_popup, default_family=None)
+    chosen: list[ModelColorFamily] = []
+    for family in (first, second):
+        if family is not None and all(existing.family_id != family.family_id for existing in chosen):
+            chosen.append(family)
+    if not chosen:
+        chosen.append(model_colors.fallback_family())
+    return tuple(chosen)
+
+
+def _model_preview_end_message(reason: str) -> str:
+    if reason == "finished":
+        return "Preview finished — returned to live lights."
+    if reason == "attention":
+        return "Preview canceled — agent needs attention."
+    if reason == "dark_hours":
+        return "Preview canceled — Dark Hours active."
+    if reason == "battery":
+        return "Preview canceled — battery display active."
+    if reason == "lid":
+        return "Preview canceled — lid event active."
+    if reason in {"outputs_disabled", "paused"}:
+        return "Preview canceled — LED output paused."
+    return "Preview stopped — returned to live lights."
 
 
 def add_provider_opener_popup(

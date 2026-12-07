@@ -27,21 +27,25 @@ from sidepulse.led_status import (
     program_for_agent_snapshot,
 )
 from sidepulse.model_colors import (
+    DEFAULT_MODEL_BAND_LEDS,
     DEFAULT_MODEL_CYCLE_SECONDS,
+    MAX_MODEL_BAND_LEDS,
+    MIN_MODEL_BAND_LEDS,
     ModelColorFamily,
     ModelColorSettings,
     default_model_color_families,
     extract_model_from_payload,
     model_from_antigravity_transcript,
     model_from_transcript_file,
+    normalize_model_band_leds,
     parse_model_colors_editor_input,
     working_model_program,
 )
 from sidepulse.models import AgentMode, AgentStatus
 from sidepulse.program_adapter import hook_report
 from sidepulse.program_presentation import DaemonMonitor, ProgramMonitor
-from sidepulse.program_status import ProgramState, phone_update
-from sidepulse.program_transport import ProgramServer
+from sidepulse.program_status import ProgramState, StatusError, phone_update
+from sidepulse.program_transport import ProgramServer, daemon_command
 from sidepulse.service import SidePulseService
 from sidepulse.settings import (
     AGENT_ANIMATION_PROFILE_CYAN,
@@ -50,7 +54,10 @@ from sidepulse.settings import (
     AGENT_ANIMATION_PROFILE_PURPLE,
     AgentMonitorSettings,
     DarkHours,
+    LED_DISPLAY_AGENT,
     LED_DISPLAY_BATTERY,
+    LED_DISPLAY_CUSTOM,
+    LID_ANIMATION_CLOSED,
     load_settings,
     save_settings,
 )
@@ -157,16 +164,18 @@ def _status(
 def test_builtin_model_family_resolution_and_defaults(model, expected_id, expected_palette):
     settings = ModelColorSettings()
     assert settings.cycle_seconds == DEFAULT_MODEL_CYCLE_SECONDS
+    assert settings.band_leds == DEFAULT_MODEL_BAND_LEDS == 4
     family = settings.resolve_family(model)
     assert family.family_id == expected_id
     assert family.palette == expected_palette
 
 
-def test_model_colors_settings_round_trip_and_editor_validation(tmp_path):
+def test_model_colors_settings_round_trip_clamping_backward_compat_and_validation(tmp_path):
     path = tmp_path / "settings.json"
     custom = ModelColorSettings(
         enabled=True,
         cycle_seconds=3.5,
+        band_leds=6,
         fallback=("#112233",),
         families=(
             ModelColorFamily("custom-ai", "Custom AI", ("custom-*",), ("#AA00FF", "#00FFAA")),
@@ -176,15 +185,65 @@ def test_model_colors_settings_round_trip_and_editor_validation(tmp_path):
     save_settings(AgentMonitorSettings(model_colors=custom), path)
     loaded = load_settings(path)
     assert loaded.model_colors == custom
+    assert loaded.model_colors.band_leds == 6
     assert loaded.model_colors.resolve_family("custom-v1").family_id == "custom-ai"
 
-    # Malformed settings recover cleanly.
-    path.write_text(json.dumps({"model_colors": {"enabled": "nope", "cycle_seconds": -5, "fallback": ["bad"]}}))
+    # Backward compatibility: Stage 3/4 settings.json without band_leds defaults to 4.
+    path.write_text(
+        json.dumps(
+            {
+                "model_colors": {
+                    "enabled": True,
+                    "cycle_seconds": 3.0,
+                    "fallback": ["#00E5FF"],
+                }
+            }
+        )
+    )
+    legacy_loaded = load_settings(path).model_colors
+    assert legacy_loaded.band_leds == 4
+    assert legacy_loaded.cycle_seconds == 3.0
+    assert legacy_loaded.families == default_model_color_families()
+
+    # Clamping and malformed band_leds recovery.
+    assert normalize_model_band_leds(0) == MIN_MODEL_BAND_LEDS
+    assert normalize_model_band_leds(-5) == MIN_MODEL_BAND_LEDS
+    assert normalize_model_band_leds(9) == MAX_MODEL_BAND_LEDS
+    assert normalize_model_band_leds(99) == MAX_MODEL_BAND_LEDS
+    assert normalize_model_band_leds(4, max_leds=2) == 2
+    assert normalize_model_band_leds(0, max_leds=2) == 1
+    assert normalize_model_band_leds(float("nan")) == 4
+    assert normalize_model_band_leds(float("inf")) == 4
+    assert normalize_model_band_leds(True) == 4
+    assert normalize_model_band_leds("6") == 4
+
+    path.write_text(
+        json.dumps(
+            {
+                "model_colors": {
+                    "enabled": "nope",
+                    "cycle_seconds": -5,
+                    "band_leds": 99,
+                    "fallback": ["bad"],
+                }
+            }
+        )
+    )
     recovered = load_settings(path).model_colors
     assert recovered.enabled is True
     assert recovered.cycle_seconds == 0.5
+    assert recovered.band_leds == 8
     assert recovered.fallback == ("#00E5FF",)
     assert recovered.families == default_model_color_families()
+
+    path.write_text(json.dumps({"model_colors": {"band_leds": 0}}))
+    assert load_settings(path).model_colors.band_leds == 1
+    path.write_text(json.dumps({"model_colors": {"band_leds": "invalid"}}))
+    assert load_settings(path).model_colors.band_leds == 4
+
+    # with_model_color_band_leds clamps and updates cleanly.
+    assert AgentMonitorSettings().with_model_color_band_leds(0).model_colors.band_leds == 1
+    assert AgentMonitorSettings().with_model_color_band_leds(15).model_colors.band_leds == 8
 
     # Dict-form families in settings.json are supported too.
     path.write_text(
@@ -199,20 +258,40 @@ def test_model_colors_settings_round_trip_and_editor_validation(tmp_path):
         )
     )
     dict_loaded = load_settings(path).model_colors
+    assert dict_loaded.band_leds == 4
     assert dict_loaded.resolve_family("llama-3.3").palette == ("#FF8800",)
 
-    # Strict editor validation rejects bad inputs.
+    # Strict editor validation clamps whole numbers and rejects non-whole inputs.
     valid_json = json.dumps([f.to_dict() for f in default_model_color_families()])
     parsed = parse_model_colors_editor_input(
         enabled=False,
         cycle_text="1.5",
+        band_leds_text="12",
         fallback_text="#00e5ff",
         families_json=valid_json,
     )
     assert parsed.enabled is False
     assert parsed.cycle_seconds == 1.5
+    assert parsed.band_leds == 8
     assert parsed.fallback == ("#00E5FF",)
 
+    parsed_min = parse_model_colors_editor_input(
+        enabled=True,
+        cycle_text="2",
+        band_leds_text="0",
+        fallback_text="#00E5FF",
+        families_json=valid_json,
+    )
+    assert parsed_min.band_leds == 1
+
+    with pytest.raises(ValueError):
+        parse_model_colors_editor_input(
+            enabled=True, cycle_text="2", band_leds_text="2.5", fallback_text="#00E5FF", families_json=valid_json
+        )
+    with pytest.raises(ValueError):
+        parse_model_colors_editor_input(
+            enabled=True, cycle_text="2", band_leds_text="abc", fallback_text="#00E5FF", families_json=valid_json
+        )
     with pytest.raises(ValueError):
         parse_model_colors_editor_input(enabled=True, cycle_text="abc", fallback_text="#00E5FF", families_json=valid_json)
     with pytest.raises(ValueError):
@@ -287,7 +366,7 @@ def test_single_working_model_generates_valid_leds_for_pro_dot_and_wasm(led_coun
     non_black = [rgb for frame in frames for rgb in frame if max(rgb) > 0]
     assert non_black
 
-    # Verify every expected palette color lights up cleanly and actually travels across LED positions.
+    # Verify every expected palette color lights up cleanly and travels across LED positions.
     for hex_color in expected_palette:
         target = _hex_to_rgb(hex_color)
         for led_idx in range(led_count):
@@ -295,16 +374,21 @@ def test_single_working_model_generates_valid_leds_for_pro_dot_and_wasm(led_coun
                 _rgb_l1(frame[led_idx], target) <= 12 for frame in frames
             ), f"{hex_color} did not travel across LED {led_idx} ({led_count}-LED) for {model}"
 
-    if led_count == 8 and len(expected_palette) >= 2:
+    if led_count == 8:
         painted_tokens = program.splitlines()[0].split()
-        assert len(painted_tokens) == 8
+        assert len(painted_tokens) == 4
         assert "#000000" not in painted_tokens
         assert set(painted_tokens) <= set(expected_palette)
-        assert all(max(rgb) > 0 for frame in frames for rgb in frame)
+        # Default 4-LED traveling band leaves the other 4 LEDs off at any moment and turns every LED off part of the lap.
+        assert [rgb != (0, 0, 0) for rgb in sampled[0]] == [True, True, True, True, False, False, False, False]
+        for ms, frame in sampled.items():
+            assert any(rgb == (0, 0, 0) for rgb in frame), f"Expected off LEDs at {ms}ms, got {frame}"
+            assert any(max(rgb) > 0 for rgb in frame), f"Expected lit band at {ms}ms, got {frame}"
+        for led_idx in range(8):
+            assert any(frame[led_idx] == (0, 0, 0) for frame in frames)
 
     if len(expected_palette) == 1:
         cyan = _hex_to_rgb(expected_palette[0])
-        # Unknown-model cyan fallback must be a traveling lit segment (cyan and off), not fixed all-cyan.
         if led_count == 2:
             assert "#00E5FF #000000" in program
             assert _rgb_l1(sampled[0][0], cyan) <= 12
@@ -313,16 +397,6 @@ def test_single_working_model_generates_valid_leds_for_pro_dot_and_wasm(led_coun
                 _rgb_l1(sampled[ms][0], (0, 0, 0)) <= 12 and _rgb_l1(sampled[ms][1], cyan) <= 12
                 for ms in range(980, 1061, 10)
             )
-        else:
-            for ms, frame in sampled.items():
-                has_lit = any(_rgb_l1(rgb, cyan) <= 12 for rgb in frame)
-                has_off = any(rgb == (0, 0, 0) for rgb in frame)
-                assert has_lit and has_off, f"Expected cyan+off segment at {ms}ms, got {frame}"
-                for rgb in frame:
-                    if max(rgb) > 8:
-                        assert rgb[0] == 0 and rgb[2] >= rgb[1], f"Unexpected non-cyan color at {ms}ms: {rgb}"
-            for led_idx in range(led_count):
-                assert any(frame[led_idx] == (0, 0, 0) for frame in frames)
     elif led_count == 2 and len(expected_palette) == 2:
         c0, c1 = (_hex_to_rgb(expected_palette[0]), _hex_to_rgb(expected_palette[1]))
         assert _rgb_l1(sampled[0][0], c0) <= 12
@@ -333,70 +407,143 @@ def test_single_working_model_generates_valid_leds_for_pro_dot_and_wasm(led_coun
         )
 
 
-def test_two_and_three_color_families_fill_all_eight_leds_without_off_pixels():
+def test_default_four_led_traveling_band_for_builtin_families_and_fallback():
     cases = [
         (
             ModelColorSettings().resolve_family("claude-opus-4-6"),
-            "#D97757 #D97757 #FAF9F5 #FAF9F5 #D97757 #D97757 #FAF9F5 #FAF9F5",
+            "#D97757 #D97757 #FAF9F5 #FAF9F5",
         ),
         (
             ModelColorSettings().resolve_family("grok-4.6"),
-            "#FFFFFF #FFFFFF #C8C8C8 #C8C8C8 #FFFFFF #FFFFFF #C8C8C8 #C8C8C8",
+            "#FFFFFF #FFFFFF #C8C8C8 #C8C8C8",
         ),
         (
             ModelColorSettings().resolve_family("gpt-5.4"),
-            "#FFFFFF #FFFFFF #D0D0D0 #D0D0D0 #FFFFFF #FFFFFF #D0D0D0 #D0D0D0",
+            "#FFFFFF #FFFFFF #D0D0D0 #D0D0D0",
         ),
         (
-            ModelColorFamily("custom-two", "Custom Two", ("custom-two",), ("#AA00FF", "#00FFAA")),
-            "#AA00FF #AA00FF #00FFAA #00FFAA #AA00FF #AA00FF #00FFAA #00FFAA",
+            ModelColorSettings().resolve_family("gemini-2.5-pro"),
+            "#3186FF #FC413D #FBBC04 #00B95C",
         ),
         (
-            ModelColorFamily("custom-three", "Custom Three", ("custom-three",), ("#FF0000", "#00FF00", "#0000FF")),
-            "#FF0000 #FF0000 #FF0000 #00FF00 #00FF00 #00FF00 #0000FF #0000FF",
+            ModelColorSettings().fallback_family(),
+            "#00E5FF #00E5FF #00E5FF #00E5FF",
         ),
     ]
 
-    ctrl8 = _wasm_controller(8)
-    ctrl2 = _wasm_controller(2)
     for family, expected_paint_line in cases:
-        prog8 = working_model_program((family,), led_count=8, cycle_seconds=2.0)
-        assert len(prog8.encode("utf-8")) <= MAX_LED_BYTES
-        assert len(prog8.splitlines()) <= MAX_LED_LINES
+        ctrl8 = _wasm_controller(8)
+        program = working_model_program((family,), led_count=8, cycle_seconds=2.0)
+        assert program.splitlines() == [expected_paint_line, "roll 2000ms linear", "repeat"]
+        validate_led_text(program)
+        assert ctrl8.parse(program, 0).ok
+
+        start_frame = ctrl8.step(0)
+        for idx, hex_color in enumerate(expected_paint_line.split()):
+            assert _rgb_l1(start_frame[idx], _hex_to_rgb(hex_color)) <= 8
+        for idx in range(4, 8):
+            assert start_frame[idx] == (0, 0, 0)
+
+        half_lap_frames = [ctrl8.step(ms) for ms in range(1010, 1022)]
+        assert any(
+            all(frame[idx] == (0, 0, 0) for idx in range(0, 4))
+            and all(
+                _rgb_l1(frame[idx], _hex_to_rgb(hex_color)) <= 8
+                for idx, hex_color in enumerate(expected_paint_line.split(), start=4)
+            )
+            for frame in half_lap_frames
+        )
+
+
+@pytest.mark.parametrize("band_leds", list(range(1, 9)))
+def test_band_length_rules_for_shorter_equal_longer_palettes_and_dot(band_leds):
+    claude = ModelColorSettings().resolve_family("claude-opus-4-6")
+    gemini = ModelColorSettings().resolve_family("gemini-2.5-pro")
+    fallback = ModelColorSettings().fallback_family()
+    three_color = ModelColorFamily(
+        "three", "Three", ("three",), ("#FF0000", "#00FF00", "#0000FF")
+    )
+
+    expected_lines = {
+        "claude": {
+            1: "#D97757 #000000",
+            2: "#D97757 #FAF9F5",
+            3: "#D97757 #D97757 #FAF9F5",
+            4: "#D97757 #D97757 #FAF9F5 #FAF9F5",
+            5: "#D97757 #D97757 #D97757 #FAF9F5 #FAF9F5",
+            6: "#D97757 #D97757 #D97757 #FAF9F5 #FAF9F5 #FAF9F5",
+            7: "#D97757 #D97757 #D97757 #D97757 #FAF9F5 #FAF9F5 #FAF9F5",
+            8: "#D97757 #D97757 #D97757 #D97757 #FAF9F5 #FAF9F5 #FAF9F5 #FAF9F5",
+        },
+        "gemini": {
+            1: "#3186FF #000000",
+            2: "#3186FF #FC413D",
+            3: "#3186FF #FC413D #FBBC04",
+            4: "#3186FF #FC413D #FBBC04 #00B95C",
+            5: "#3186FF #3186FF #FC413D #FBBC04 #00B95C",
+            6: "#3186FF #3186FF #FC413D #FBBC04 #FBBC04 #00B95C",
+            7: "#3186FF #3186FF #FC413D #FC413D #FBBC04 #FBBC04 #00B95C",
+            8: "#3186FF #3186FF #FC413D #FC413D #FBBC04 #FBBC04 #00B95C #00B95C",
+        },
+        "three": {
+            1: "#FF0000 #000000",
+            2: "#FF0000 #00FF00",
+            3: "#FF0000 #00FF00 #0000FF",
+            4: "#FF0000 #FF0000 #00FF00 #0000FF",
+            5: "#FF0000 #FF0000 #00FF00 #00FF00 #0000FF",
+            6: "#FF0000 #FF0000 #00FF00 #00FF00 #0000FF #0000FF",
+            7: "#FF0000 #FF0000 #FF0000 #00FF00 #00FF00 #0000FF #0000FF",
+            8: "#FF0000 #FF0000 #FF0000 #00FF00 #00FF00 #00FF00 #0000FF #0000FF",
+        },
+        "fallback": {
+            1: "#00E5FF #000000",
+            2: "#00E5FF #00E5FF",
+            3: "#00E5FF #00E5FF #00E5FF",
+            4: "#00E5FF #00E5FF #00E5FF #00E5FF",
+            5: "#00E5FF #00E5FF #00E5FF #00E5FF #00E5FF",
+            6: "#00E5FF #00E5FF #00E5FF #00E5FF #00E5FF #00E5FF",
+            7: "#00E5FF #00E5FF #00E5FF #00E5FF #00E5FF #00E5FF #00E5FF",
+            8: "#00E5FF #00E5FF #00E5FF #00E5FF #00E5FF #00E5FF #00E5FF #00E5FF",
+        },
+    }
+
+    ctrl8 = _wasm_controller(8)
+    for key, family in (("claude", claude), ("gemini", gemini), ("three", three_color), ("fallback", fallback)):
+        prog8 = working_model_program((family,), led_count=8, band_leds=band_leds)
         validate_led_text(prog8)
-        assert prog8.splitlines()[0] == expected_paint_line
-        painted_tokens = prog8.splitlines()[0].split()
-        assert len(painted_tokens) == 8
-        assert "#000000" not in painted_tokens
-        assert "roll " in prog8
-        assert "pulse" not in prog8
-        for color in family.palette:
-            assert color in painted_tokens
-
-        scaled8 = working_model_program((family,), led_count=8, cycle_seconds=2.0, brightness=128)
-        assert len(scaled8.encode("utf-8")) <= MAX_LED_BYTES
-        assert len(scaled8.splitlines()) <= MAX_LED_LINES
-        validate_led_text(scaled8)
-        assert "roll " in scaled8
-        assert "pulse" not in scaled8
-
+        assert prog8.splitlines()[0] == expected_lines[key][band_leds]
         assert ctrl8.parse(prog8, 0).ok
-        frames8 = [ctrl8.step(ms) for ms in range(0, 2101, 10)]
-        assert all(rgb != (0, 0, 0) for frame in frames8 for rgb in frame)
-        for hex_color in family.palette:
-            target = _hex_to_rgb(hex_color)
-            for led_idx in range(8):
-                assert any(
-                    _rgb_l1(frame[led_idx], target) <= 12 for frame in frames8
-                ), f"{hex_color} did not visit LED {led_idx} for {family.family_id}"
+        frame0 = ctrl8.step(0)
+        assert sum(1 for rgb in frame0 if max(rgb) > 0) == band_leds
+        assert sum(1 for rgb in frame0 if rgb == (0, 0, 0)) == 8 - band_leds
 
-        prog2 = working_model_program((family,), led_count=2, cycle_seconds=2.0)
-        assert len(prog2.encode("utf-8")) <= MAX_LED_BYTES
-        assert len(prog2.splitlines()) <= MAX_LED_LINES
+    # Dot (2 LEDs): N=1 lights 1 LED traveling between positions; N>=2 preserves 2-color behavior.
+    ctrl2 = _wasm_controller(2)
+    claude_dot = working_model_program((claude,), led_count=2, band_leds=band_leds)
+    gemini_dot = working_model_program((gemini,), led_count=2, band_leds=band_leds)
+    fallback_dot = working_model_program((fallback,), led_count=2, band_leds=band_leds)
+    for prog2 in (claude_dot, gemini_dot, fallback_dot):
         validate_led_text(prog2)
-        assert "roll " in prog2
-        assert "pulse" not in prog2
         assert ctrl2.parse(prog2, 0).ok
+
+    if band_leds == 1:
+        assert claude_dot.splitlines()[0] == "#D97757 #000000"
+        assert gemini_dot.splitlines()[0] == "#3186FF #000000"
+        assert fallback_dot.splitlines()[0] == "#00E5FF #000000"
+        assert ctrl2.parse(claude_dot, 0).ok
+        dot_t0 = ctrl2.step(0)
+        dot_half = [ctrl2.step(ms) for ms in range(1010, 1022)]
+        assert _rgb_l1(dot_t0[0], _hex_to_rgb("#D97757")) <= 8
+        assert dot_t0[1] == (0, 0, 0)
+        assert any(
+            frame[0] == (0, 0, 0) and _rgb_l1(frame[1], _hex_to_rgb("#D97757")) <= 8
+            for frame in dot_half
+        )
+    else:
+        assert claude_dot.splitlines()[0] == "#D97757 #FAF9F5"
+        assert "#3186FF #FC413D" in gemini_dot
+        assert "#FBBC04 #00B95C" in gemini_dot
+        assert fallback_dot.splitlines()[0] == "#00E5FF #000000"
 
 
 def test_notch_renderer_shows_visible_motion_for_all_builtin_families_and_fallback():
@@ -433,8 +580,10 @@ def test_notch_renderer_shows_visible_motion_for_all_builtin_families_and_fallba
         quarter_raw, quarter_notch = render_notch(520)
         assert len(early_notch) == 8 and len(quarter_notch) == 8
 
-        # Raw 8-LED hardware output has spatial contrast and moves between t=20ms and quarter-lap t=520ms.
+        # Raw 8-LED hardware output has lit band + dark LEDs and moves between t=20ms and quarter-lap t=520ms.
         for raw_sample in (early_raw, quarter_raw):
+            assert any(rgb == (0, 0, 0) for rgb in raw_sample), f"Expected off LEDs for {model}: {raw_sample}"
+            assert any(max(rgb) > 0 for rgb in raw_sample), f"Expected lit LEDs for {model}: {raw_sample}"
             raw_spread = max(
                 max(led[ch] for led in raw_sample) - min(led[ch] for led in raw_sample)
                 for ch in range(3)
@@ -447,20 +596,19 @@ def test_notch_renderer_shows_visible_motion_for_all_builtin_families_and_fallba
         )
         assert raw_motion >= 40, f"Raw 8-LED output showed insufficient motion for {model}: {early_raw} vs {quarter_raw}"
 
-        # Chromatic and segmented models also show clear spatial contrast and motion in Notch tone-mapping.
-        if model in ("claude-opus-4-6", "gemini-2.5-pro", None):
-            for notch_sample in (early_notch, quarter_notch):
-                channel_spread = max(
-                    max(led[ch] for led in notch_sample) - min(led[ch] for led in notch_sample)
-                    for ch in range(4)
-                )
-                assert channel_spread > 0.15, f"Notch rendered flat for {model}: {notch_sample}"
-            motion_delta = max(
-                abs(a[ch] - b[ch])
-                for a, b in zip(early_notch, quarter_notch)
+        # Every family and fallback shows clear spatial contrast and motion in Notch tone-mapping.
+        for notch_sample in (early_notch, quarter_notch):
+            channel_spread = max(
+                max(led[ch] for led in notch_sample) - min(led[ch] for led in notch_sample)
                 for ch in range(4)
             )
-            assert motion_delta > 0.25, f"Notch showed insufficient motion for {model}: {early_notch} vs {quarter_notch}"
+            assert channel_spread > 0.15, f"Notch rendered flat for {model}: {notch_sample}"
+        motion_delta = max(
+            abs(a[ch] - b[ch])
+            for a, b in zip(early_notch, quarter_notch)
+            for ch in range(4)
+        )
+        assert motion_delta > 0.25, f"Notch showed insufficient motion for {model}: {early_notch} vs {quarter_notch}"
 
 
 @pytest.mark.parametrize("led_count", [8, 2])
@@ -544,6 +692,9 @@ def test_multiple_working_models_play_sequential_passes_and_repeat_without_mixin
             assert any(
                 _rgb_l1(frames[ms][led_idx], grgb) <= 15 for ms in range(2320, 4001, 20)
             ), f"{gname} did not travel across LED {led_idx} during Pass 2 ({led_count} LEDs)"
+    if led_count == 8:
+        assert any(rgb == (0, 0, 0) for rgb in frames[1000])
+        assert any(rgb == (0, 0, 0) for rgb in frames[3000])
 
 
 def test_configurable_cycle_length_scales_pass_duration():
@@ -595,10 +746,11 @@ def test_configurable_cycle_length_scales_pass_duration():
 
 
 @pytest.mark.parametrize("led_count", [8, 2])
-@pytest.mark.parametrize("family_count", [2, 4, 5, 6, 10])
+@pytest.mark.parametrize("band_leds", [1, 2, 4, 6, 8])
+@pytest.mark.parametrize("family_count", [1, 2, 4, 5, 6, 10])
 @pytest.mark.parametrize("cycle_seconds", [0.5, 2.0, 30.0])
 @pytest.mark.parametrize("brightness", [255, 128])
-def test_many_working_families_stay_within_hardware_limits(led_count, family_count, cycle_seconds, brightness):
+def test_many_working_families_stay_within_hardware_limits(led_count, band_leds, family_count, cycle_seconds, brightness):
     many = tuple(
         ModelColorFamily(
             family_id=f"model-{idx}",
@@ -612,6 +764,7 @@ def test_many_working_families_stay_within_hardware_limits(led_count, family_cou
         many,
         led_count=led_count,
         cycle_seconds=cycle_seconds,
+        band_leds=band_leds,
         brightness=brightness,
     )
     assert len(program.encode("utf-8")) <= MAX_LED_BYTES
@@ -636,6 +789,49 @@ def test_all_builtin_families_plus_fallback_fit_with_brightness(led_count):
         assert family.palette[0] in program
     controller = _wasm_controller(led_count)
     assert controller.parse(program, 0).ok
+
+
+def test_all_band_lengths_and_one_to_ten_families_respect_hardware_limits():
+    controllers = {8: _wasm_controller(8), 2: _wasm_controller(2)}
+    ten_families = tuple(
+        ModelColorFamily(
+            family_id=f"model-{idx}",
+            name=f"Model {idx}",
+            matches=(f"model-{idx}",),
+            palette=(f"#{(idx * 29) % 256:02X}80FF", "#FFFFFF"),
+        )
+        for idx in range(10)
+    )
+    for led_count in (8, 2):
+        controller = controllers[led_count]
+        for band_leds in range(1, 9):
+            for family_count in range(1, 11):
+                for brightness in (255, 128):
+                    program = working_model_program(
+                        ten_families[:family_count],
+                        led_count=led_count,
+                        cycle_seconds=2.0,
+                        band_leds=band_leds,
+                        brightness=brightness,
+                    )
+                    assert len(program.encode("utf-8")) <= MAX_LED_BYTES
+                    assert len(program.splitlines()) <= MAX_LED_LINES
+                    validate_led_text(program)
+                    assert "roll " in program
+                    assert "pulse" not in program
+                    assert controller.parse(program, 0).ok
+                    # When hardware limits force truncation, earlier families stay in config order.
+                    assert ten_families[0].palette[0] in program
+                    seen_positions = [
+                        program.find(family.palette[0])
+                        for family in ten_families[:family_count]
+                        if family.palette[0] in program
+                    ]
+                    assert seen_positions == sorted(seen_positions)
+                    # Contiguous prefix only: no skipped middle family before a kept later family.
+                    included_count = len(seen_positions)
+                    for idx in range(included_count):
+                        assert ten_families[idx].palette[0] in program
 
 
 @pytest.mark.parametrize("led_count", [8, 2])
@@ -1143,3 +1339,311 @@ def test_opencode_plugin_emits_model_when_present_and_omits_when_absent():
     )
     assert reports[0]["context"]["model"] == "claude-opus-4-6"
     assert "model" not in reports[1]["context"]
+
+
+def test_daemon_model_preview_start_stop_timeout_brightness_and_restart_safety(tmp_path, monkeypatch):
+    config_file = tmp_path / "settings.json"
+    settings = (
+        AgentMonitorSettings()
+        .with_device_brightness("pro-1", 128, name="Pro", path=str(tmp_path / "Pro"))
+        .with_device_brightness("dot-1", 200, name="Dot", path=str(tmp_path / "Dot"))
+        .with_device_display("custom-1", LED_DISPLAY_CUSTOM, name="Custom", path=str(tmp_path / "Custom"))
+    )
+    save_settings(settings, config_file)
+    before_bytes = config_file.read_bytes()
+
+    pro_root = tmp_path / "SidePulsePro"
+    dot_root = tmp_path / "SidePulseDot"
+    custom_root = tmp_path / "SidePulseCustom"
+    for folder in (pro_root, dot_root, custom_root):
+        folder.mkdir()
+
+    pro_target = pro_root / "LEDS.LED"
+    dot_target = dot_root / "LEDS.LED"
+    custom_target = custom_root / "LEDS.LED"
+
+    service = SidePulseService()
+    service.runtime.devices = [
+        DeviceCandidate(pro_root, pro_target, "test", device_id="pro-1", model="SidePulse Pro", led_count=8),
+        DeviceCandidate(dot_root, dot_target, "test", device_id="dot-1", model="SidePulse Dot", led_count=2),
+        DeviceCandidate(custom_root, custom_target, "test", device_id="custom-1", model="SidePulse Pro", led_count=8),
+    ]
+    current_mode = [AgentMode.IDLE_READY]
+    service.monitor = SimpleNamespace(
+        snapshot=lambda include_stale=False: SimpleNamespace(
+            aggregate=SimpleNamespace(mode=current_mode[0]),
+            statuses=(),
+        )
+    )
+
+    clock_now = [100.0]
+    monkeypatch.setattr("sidepulse.service.time.monotonic", lambda: clock_now[0])
+
+    writes: list[tuple[Path, str]] = []
+
+    def fake_write(program: str, *, device_path: Path | None = None, **_kw) -> Path:
+        assert device_path is not None
+        writes.append((device_path, program))
+        return device_path
+
+    claude = ModelColorSettings().resolve_family("claude-opus-4-6")
+    gemini = ModelColorSettings().resolve_family("gemini-2.5-pro")
+    prog_8 = working_model_program((claude, gemini), led_count=8, cycle_seconds=2.0, band_leds=4)
+    prog_2 = working_model_program((claude, gemini), led_count=2, cycle_seconds=2.0, band_leds=4)
+
+    with (
+        patch("sidepulse.service.load_settings", return_value=settings),
+        patch("sidepulse.service.write_led_program", side_effect=fake_write),
+    ):
+        # Start preview: writes brightness-scaled 8-LED to Pro and 2-LED to Dot; skips Custom.
+        reply = service.handle_command(
+            {
+                "v": 1,
+                "type": "start_model_preview",
+                "program_8": prog_8,
+                "program_2": prog_2,
+                "duration_seconds": 10.0,
+                "label": "Claude / Anthropic + Gemini / Google",
+            }
+        )
+        assert reply["ok"] is True
+        assert reply["model_preview"]["active"] is True
+        assert reply["model_preview"]["label"] == "Claude / Anthropic + Gemini / Google"
+        assert len(writes) == 2
+        pro_written = dict(writes)[pro_target]
+        dot_written = dict(writes)[dot_target]
+        assert pro_written.startswith("brightness 128\n")
+        assert "#D97757" in pro_written and "#3186FF" in pro_written
+        assert dot_written.startswith("brightness 200\n")
+        assert custom_target not in dict(writes)
+
+        # Preview is ephemeral: no sessions, no keep-awake, no phone events, settings file untouched.
+        assert service.program_state.statuses() == ()
+        service.runtime.last_snapshot = SimpleNamespace(
+            aggregate=SimpleNamespace(mode=AgentMode.IDLE_READY, active_count=0),
+            statuses=(),
+            collected_at=datetime.now(timezone.utc),
+        )
+        service.runtime.settings = settings
+        assert service.runtime.update_agent_awake_request(AgentMode.IDLE_READY) is False
+        assert service.runtime.external_hold_active is False
+        assert config_file.read_bytes() == before_bytes
+        assert SidePulseService().model_preview_status()["active"] is False
+
+        # Stop early returns immediately to live state.
+        writes.clear()
+        stop_reply = service.handle_command({"v": 1, "type": "stop_model_preview", "reason": "stopped"})
+        assert stop_reply["ok"] is True
+        assert stop_reply["stopped"] is True
+        assert stop_reply["model_preview"]["active"] is False
+        assert stop_reply["model_preview"]["end_reason"] == "stopped"
+        assert dict(writes)[pro_target].startswith("brightness 128\n")
+        assert "roll " not in dict(writes)[pro_target]
+
+        # Start again and let 10s timeout expire automatically.
+        writes.clear()
+        service.handle_command(
+            {
+                "v": 1,
+                "type": "start_model_preview",
+                "program_8": prog_8,
+                "program_2": prog_2,
+                "duration_seconds": 10.0,
+                "label": "Claude / Anthropic",
+            }
+        )
+        writes.clear()
+        clock_now[0] += 5.0
+        service.sync_outputs()
+        assert service.model_preview_status()["active"] is True
+        assert writes == []
+
+        clock_now[0] += 5.1
+        service.sync_outputs()
+        status_after_timeout = service.model_preview_status()
+        assert status_after_timeout["active"] is False
+        assert status_after_timeout["end_reason"] == "finished"
+        assert set(dict(writes)) == {pro_target, dot_target}
+
+
+def test_daemon_model_preview_live_state_precedence(tmp_path, monkeypatch):
+    pro_root = tmp_path / "SidePulsePro"
+    pro_root.mkdir()
+    pro_target = pro_root / "LEDS.LED"
+
+    service = SidePulseService()
+    service.runtime.devices = [
+        DeviceCandidate(pro_root, pro_target, "test", device_id="pro-1", model="SidePulse Pro", led_count=8),
+    ]
+    service.runtime.last_battery_snapshot = BatterySnapshot(percent=80)
+
+    current_mode = [AgentMode.IDLE_READY]
+    current_statuses: list[AgentStatus] = []
+    current_settings = [AgentMonitorSettings()]
+    clock_now = [200.0]
+
+    service.monitor = SimpleNamespace(
+        snapshot=lambda include_stale=False: SimpleNamespace(
+            aggregate=SimpleNamespace(mode=current_mode[0]),
+            statuses=tuple(current_statuses),
+        )
+    )
+    monkeypatch.setattr("sidepulse.service.time.monotonic", lambda: clock_now[0])
+    monkeypatch.setattr("sidepulse.service.load_settings", lambda: current_settings[0])
+
+    writes: list[str] = []
+    monkeypatch.setattr(
+        "sidepulse.service.write_led_program",
+        lambda program, device_path=None, **_kw: writes.append(program) or device_path,
+    )
+
+    claude = ModelColorSettings().resolve_family("claude-opus-4-6")
+    prog_8 = working_model_program((claude,), led_count=8, cycle_seconds=2.0, band_leds=4)
+    prog_2 = working_model_program((claude,), led_count=2, cycle_seconds=2.0, band_leds=4)
+
+    def start_preview():
+        return service.handle_command(
+            {
+                "v": 1,
+                "type": "start_model_preview",
+                "program_8": prog_8,
+                "program_2": prog_2,
+                "duration_seconds": 10.0,
+                "label": "Claude / Anthropic",
+            }
+        )
+
+    # 1. Idle, Working, Tool Running, Long Task Progress, and Completed do NOT cancel preview.
+    start_preview()
+    for live_mode, live_statuses in (
+        (AgentMode.IDLE_READY, []),
+        (AgentMode.WORKING, [_status(mode=AgentMode.WORKING, model="gemini-2.5-pro")]),
+        (AgentMode.TOOL_RUNNING, [_status(mode=AgentMode.TOOL_RUNNING, model="gemini-2.5-pro")]),
+        (AgentMode.LONG_TASK_PROGRESS, [_status(mode=AgentMode.LONG_TASK_PROGRESS, model="grok-4")]),
+        (AgentMode.COMPLETED, [_status(mode=AgentMode.COMPLETED, model="gemini-2.5-pro")]),
+    ):
+        current_mode[0] = live_mode
+        current_statuses[:] = live_statuses
+        clock_now[0] += 0.5
+        service.sync_outputs()
+        assert service.model_preview_status()["active"] is True
+        assert service.last_program_by_target[f"file:{pro_target}"] == prog_8
+
+    # 2. Waiting for Input cancels preview permanently (does not resume when returning to Idle).
+    current_mode[0] = AgentMode.WAITING_FOR_INPUT
+    current_statuses[:] = [_status(mode=AgentMode.WAITING_FOR_INPUT, model="gemini-2.5-pro")]
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+    assert service.model_preview_status()["end_reason"] == "attention"
+    assert service.last_program_by_target[f"file:{pro_target}"] == builtin_animation_program("amber-pulse", 8)
+    with pytest.raises(StatusError):
+        start_preview()
+
+    current_mode[0] = AgentMode.IDLE_READY
+    current_statuses[:] = []
+    clock_now[0] += 0.5
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+    assert service.last_program_by_target[f"file:{pro_target}"] == builtin_animation_program("idle-pulse", 8)
+
+    # 3. Blocked / Error cancels preview permanently and blocks starting one.
+    start_preview()
+    current_mode[0] = AgentMode.BLOCKED_ERROR
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+    assert service.model_preview_status()["end_reason"] == "attention"
+    with pytest.raises(StatusError):
+        start_preview()
+    current_mode[0] = AgentMode.IDLE_READY
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+
+    # 4. Lid animation and lid-closed hold cancel preview permanently.
+    start_preview()
+    service.play_lid_animation(LID_ANIMATION_CLOSED)
+    assert service.model_preview_status()["active"] is False
+    assert service.model_preview_status()["end_reason"] == "lid"
+    with pytest.raises(StatusError):
+        start_preview()
+    clock_now[0] += 5.0
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+
+    # 5. Battery preview and Battery display mode cancel preview permanently.
+    start_preview()
+    service.battery_preview_until = clock_now[0] + 7.0
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+    assert service.model_preview_status()["end_reason"] == "battery"
+    with pytest.raises(StatusError):
+        start_preview()
+    clock_now[0] += 8.0
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+
+    start_preview()
+    current_settings[0] = AgentMonitorSettings().with_led_display(LED_DISPLAY_BATTERY)
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+    assert service.model_preview_status()["end_reason"] == "battery"
+    with pytest.raises(StatusError):
+        start_preview()
+    current_settings[0] = AgentMonitorSettings()
+
+    # 6. Dark Hours cancels preview permanently (does not resume after Dark Hours ends).
+    start_preview()
+    current_settings[0] = AgentMonitorSettings(dark_hours=DarkHours(enabled=True))
+    with patch("sidepulse.settings.datetime") as clock_dt:
+        clock_dt.now.return_value = datetime(2026, 12, 5, 2)
+        service.sync_outputs()
+        assert service.model_preview_status()["active"] is False
+        assert service.model_preview_status()["end_reason"] == "dark_hours"
+        assert service.last_program_by_target[f"file:{pro_target}"] == "off"
+        with pytest.raises(StatusError):
+            start_preview()
+    current_settings[0] = AgentMonitorSettings()
+    service.sync_outputs()
+    assert service.model_preview_status()["active"] is False
+
+
+def test_ipc_model_preview_round_trip(tmp_path):
+    service = SidePulseService()
+    claude = ModelColorSettings().resolve_family("claude-opus-4-6")
+    prog_8 = working_model_program((claude,), led_count=8, cycle_seconds=2.0, band_leds=4)
+    prog_2 = working_model_program((claude,), led_count=2, cycle_seconds=2.0, band_leds=4)
+
+    with tempfile.TemporaryDirectory(prefix="sp-prev-", dir="/tmp") as tmp_dir:
+        sock = Path(tmp_dir) / "status.sock"
+        server = ProgramServer(service.program_state, path=sock, on_command=service.handle_command)
+        server.start()
+        try:
+            with patch("sidepulse.service.load_settings", return_value=AgentMonitorSettings()):
+                started = daemon_command(
+                    {
+                        "type": "start_model_preview",
+                        "program_8": prog_8,
+                        "program_2": prog_2,
+                        "duration_seconds": 10.0,
+                        "label": "Claude / Anthropic",
+                    },
+                    path=sock,
+                )
+                assert started["ok"] is True
+                assert started["model_preview"]["active"] is True
+
+                info = daemon_command({"type": "get_state"}, path=sock)
+                assert info["runtime"]["model_preview"]["active"] is True
+                assert info["runtime"]["model_preview"]["label"] == "Claude / Anthropic"
+
+                stopped = daemon_command({"type": "stop_model_preview", "reason": "stopped"}, path=sock)
+                assert stopped["ok"] is True
+                assert stopped["stopped"] is True
+                assert stopped["model_preview"]["active"] is False
+                assert stopped["model_preview"]["end_reason"] == "stopped"
+
+                after = daemon_command({"type": "get_state"}, path=sock)
+                assert after["runtime"]["model_preview"]["active"] is False
+                assert after["runtime"]["model_preview"]["end_reason"] == "stopped"
+        finally:
+            server.stop()
+            service.program_state.close()
