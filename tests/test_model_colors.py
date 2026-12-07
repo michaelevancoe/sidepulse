@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sqlite3
@@ -28,16 +29,28 @@ from sidepulse.led_status import (
 )
 from sidepulse.model_colors import (
     DEFAULT_MODEL_BAND_LEDS,
+    DEFAULT_MODEL_BLANK_LEDS,
     DEFAULT_MODEL_CYCLE_SECONDS,
+    DEFAULT_MODEL_SATURATION_PERCENT,
     MAX_MODEL_BAND_LEDS,
+    MAX_MODEL_BLANK_LEDS,
+    MAX_MODEL_CYCLE_SECONDS,
+    MAX_MODEL_SATURATION_PERCENT,
     MIN_MODEL_BAND_LEDS,
+    MIN_MODEL_BLANK_LEDS,
+    MIN_MODEL_CYCLE_SECONDS,
+    MIN_MODEL_SATURATION_PERCENT,
     ModelColorFamily,
     ModelColorSettings,
+    adjust_hex_saturation,
     default_model_color_families,
     extract_model_from_payload,
     model_from_antigravity_transcript,
     model_from_transcript_file,
     normalize_model_band_leds,
+    normalize_model_blank_leds,
+    normalize_model_cycle_seconds,
+    normalize_model_saturation_percent,
     parse_model_colors_editor_input,
     working_model_program,
 )
@@ -54,10 +67,14 @@ from sidepulse.settings import (
     AGENT_ANIMATION_PROFILE_PURPLE,
     AgentMonitorSettings,
     DarkHours,
+    ExternalHoldSettings,
+    FileHoldSource,
     LED_DISPLAY_AGENT,
     LED_DISPLAY_BATTERY,
     LED_DISPLAY_CUSTOM,
     LID_ANIMATION_CLOSED,
+    ProcessHoldSource,
+    SLEEP_PREVENTION_ALWAYS,
     load_settings,
     save_settings,
 )
@@ -1647,3 +1664,583 @@ def test_ipc_model_preview_round_trip(tmp_path):
         finally:
             server.stop()
             service.program_state.close()
+
+
+def test_default_settings_byte_for_byte_identical_to_fo_main_16c4484():
+    defaults = default_model_color_families()
+    fallback = ModelColorSettings().fallback_family()
+    three = ModelColorFamily("three", "Three", ("three",), ("#FF0000", "#00FF00", "#0000FF"))
+    ten = tuple(
+        ModelColorFamily(
+            family_id=f"model-{idx}",
+            name=f"Model {idx}",
+            matches=(f"model-{idx}",),
+            palette=(f"#{(idx * 29) % 256:02X}80FF", "#FFFFFF"),
+        )
+        for idx in range(10)
+    )
+    family_sets = [
+        ("single:grok", (defaults[0],)),
+        ("single:claude", (defaults[1],)),
+        ("single:gemini", (defaults[2],)),
+        ("single:openai", (defaults[3],)),
+        ("single:fallback", (fallback,)),
+        ("single:three", (three,)),
+        ("multi:claude+gemini", (defaults[1], defaults[2])),
+        ("multi:all5", (*defaults, fallback)),
+    ] + [(f"multi:ten:{k}", ten[:k]) for k in range(1, 11)]
+
+    records: dict[str, str] = {}
+    for label, families in family_sets:
+        for led_count in (8, 2):
+            for band_leds in range(1, 9):
+                for brightness in (255, 128, 64, 0):
+                    prog = working_model_program(
+                        families,
+                        led_count=led_count,
+                        cycle_seconds=2.0,
+                        band_leds=band_leds,
+                        blank_leds=0,
+                        saturation_percent=100,
+                        brightness=brightness,
+                    )
+                    records[f"{label}|L={led_count}|N={band_leds}|B={brightness}"] = prog
+
+    assert len(records) == 1152
+    assert (
+        hashlib.sha256(json.dumps(records, sort_keys=True).encode("utf-8")).hexdigest()
+        == "c3cdd7a68535e67ae62d851ed6cb2994c72a3d8d2585bc541cb046b054ff4b5a"
+    )
+    expected_buckets = {
+        "single:": "6c1e2c28c366f3a356af4656f536ac3c70e4c7987d27ed8c26454f63b3221910",
+        "multi:claude+gemini": "d39893a92d25ffd5e0991c4b4d52d1379c643a8a9a5bc123f284fbeea64add79",
+        "multi:all5": "cccd201cd002c6754c934997cbdc6430b7578ea91b23d167477933e134d810e6",
+        "multi:ten:": "bcdad0294bef0a09a7705e9b54c1ffda8a8f4d26611da15b94ec186c796c943f",
+    }
+    for prefix, expected_sha in expected_buckets.items():
+        subset = {k: v for k, v in records.items() if k.startswith(prefix)}
+        assert hashlib.sha256(json.dumps(subset, sort_keys=True).encode("utf-8")).hexdigest() == expected_sha
+
+    assert records["single:claude|L=8|N=4|B=255"] == (
+        "#D97757 #D97757 #FAF9F5 #FAF9F5\nroll 2000ms linear\nrepeat"
+    )
+    assert records["single:fallback|L=8|N=4|B=128"] == (
+        "brightness 128\n#00E5FF #00E5FF #00E5FF #00E5FF\nroll 2000ms linear\nrepeat"
+    )
+    assert records["multi:claude+gemini|L=8|N=4|B=255"] == (
+        "off 160ms cosine\n"
+        "#D97757 #D97757 #FAF9F5 #FAF9F5 160ms cosine\n"
+        "roll 1680ms linear\n"
+        "off 160ms cosine\n"
+        "#3186FF #FC413D #FBBC04 #00B95C 160ms cosine\n"
+        "roll 1680ms linear\n"
+        "repeat"
+    )
+
+
+def test_color_saturation_applies_globally_preserves_achromatics_and_brightness():
+    custom_family = ModelColorFamily("custom", "Custom", ("custom-*",), ("#FF2244", "#22DD88"))
+    all_families = (*default_model_color_families(), custom_family, ModelColorSettings().fallback_family())
+
+    # White, silvers, and off stay bit-for-bit identical at every saturation percentage.
+    for pct in (0, 25, 50, 75, 100):
+        for achromatic in ("#FFFFFF", "#C8C8C8", "#D0D0D0", "#000000"):
+            assert adjust_hex_saturation(achromatic, pct) == achromatic
+
+    # Built-in chromatic colors, custom palette, and cyan fallback follow 100% -> 50% -> 0%.
+    for family in all_families:
+        for hex_color in family.palette:
+            assert adjust_hex_saturation(hex_color, 100) == hex_color
+            rgb100 = _hex_to_rgb(hex_color)
+            rgb50 = _hex_to_rgb(adjust_hex_saturation(hex_color, 50))
+            rgb0 = _hex_to_rgb(adjust_hex_saturation(hex_color, 0))
+            # 0% is always neutral gray without crushing bright colors to black.
+            assert rgb0[0] == rgb0[1] == rgb0[2]
+            if max(rgb100) > 0:
+                assert rgb0[0] > 0
+            spread100 = max(rgb100) - min(rgb100)
+            spread50 = max(rgb50) - min(rgb50)
+            spread0 = max(rgb0) - min(rgb0)
+            assert spread0 == 0
+            if spread100 > 5:
+                assert 0 < spread50 < spread100
+
+    # Saturation propagates through program_for_agent_snapshot for built-ins, custom, and cyan fallback
+    # on Pro (8), Dot (2), and Notch, while keeping brightness scaling intact.
+    for model_id, sample_color in (
+        ("claude-opus-4-6", "#D97757"),
+        ("gemini-2.5-pro", "#3186FF"),
+        ("custom-v1", "#FF2244"),
+        (None, "#00E5FF"),
+    ):
+        gray_hex = adjust_hex_saturation(sample_color, 0)
+        pale_hex = adjust_hex_saturation(sample_color, 50)
+        for led_count in (8, 2):
+            base_settings = AgentMonitorSettings(
+                model_colors=ModelColorSettings(
+                    families=(custom_family, *default_model_color_families()),
+                    saturation_percent=0,
+                )
+            )
+            prog0 = program_for_agent_snapshot(
+                AgentMode.WORKING,
+                (_status(model=model_id),),
+                settings=base_settings,
+                led_count=led_count,
+                brightness=128,
+            )
+            assert prog0.startswith("brightness 128\n")
+            assert gray_hex in prog0
+            assert sample_color not in prog0
+
+            settings50 = base_settings.with_model_color_saturation_percent(50)
+            prog50 = program_for_agent_snapshot(
+                AgentMode.WORKING,
+                (_status(model=model_id),),
+                settings=settings50,
+                led_count=led_count,
+                brightness=128,
+            )
+            assert prog50.startswith("brightness 128\n")
+            assert pale_hex in prog50
+
+            ctrl = _wasm_controller(led_count)
+            assert ctrl.parse(prog0, 0).ok
+            frames = [ctrl.step(ms) for ms in range(0, 2001, 100)]
+            for fr in frames:
+                for r, g, b in fr:
+                    if max(r, g, b) > 0:
+                        assert max(r, g, b) - min(r, g, b) <= 2
+
+    # Notch tone-mapping preserves neutral grays at 0% saturation.
+    from sidepulse.virtual_device import LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
+
+    ctrl8 = _wasm_controller(8)
+    fallback_gray_prog = working_model_program(
+        (ModelColorSettings().fallback_family(),),
+        led_count=8,
+        saturation_percent=0,
+    )
+    assert ctrl8.parse(fallback_gray_prog, 0).ok
+    pixels = ctrl8.step(0)
+    rgba = [(r / 255.0, g / 255.0, b / 255.0, max(r, g, b) / 255.0) for r, g, b in pixels]
+    for idx in range(8):
+        blended = blended_led_color_at_x(rgba, (idx + 0.5) * 10.0, 10.0)
+        mapped = tone_mapped_led_color(*blended, boost=LED_CORE_BOOST, alpha_scale=0.92)
+        assert abs(mapped[0] - mapped[1]) < 1e-6 and abs(mapped[1] - mapped[2]) < 1e-6
+
+
+def test_blank_led_gap_exits_fully_with_no_overlap_on_pro_dot_and_notch():
+    from sidepulse.virtual_device import LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
+
+    defaults = default_model_color_families()
+    fallback = ModelColorSettings().fallback_family()
+    rainbow = ModelColorFamily(
+        "rainbow",
+        "Rainbow",
+        ("rainbow",),
+        ("#FF0000", "#FF7700", "#FFFF00", "#00FF00", "#00FFFF", "#0000FF", "#7700FF", "#FF00FF"),
+    )
+
+    ctrl8 = _wasm_controller(8)
+    for fam in (*defaults, fallback, rainbow):
+        for band_leds in (1, 4, 8):
+            for blank_leds in (1, 4, 8, 12, 24):
+                prog = working_model_program(
+                    (fam,),
+                    led_count=8,
+                    cycle_seconds=2.0,
+                    band_leds=band_leds,
+                    blank_leds=blank_leds,
+                )
+                validate_led_text(prog)
+                ctrl8.reset(0)
+                assert ctrl8.parse(prog, 0).ok, (fam.family_id, band_leds, blank_leds, prog)
+
+                frames = [(ms, ctrl8.step(ms)) for ms in range(0, 4201, 10)]
+                lit_runs: list[int] = []
+                dark_runs: list[int] = []
+                cur_lit = 0
+                cur_dark = 0
+                for ms, fr in frames:
+                    lit = [idx for idx, rgb in enumerate(fr) if max(rgb) > 0]
+                    if lit:
+                        # Contiguous block only: never two bands on device and never half-in/half-out wraparound.
+                        assert lit == list(range(lit[0], lit[-1] + 1)), (
+                            f"Two bands/wrap at {ms}ms for {fam.family_id} N={band_leds} G={blank_leds}: {lit}\n{prog}"
+                        )
+                        cur_lit += 10
+                        if cur_dark > 0:
+                            dark_runs.append(cur_dark)
+                            cur_dark = 0
+                    else:
+                        cur_dark += 10
+                        if cur_lit > 0:
+                            lit_runs.append(cur_lit)
+                            cur_lit = 0
+
+                assert lit_runs and dark_runs, (fam.family_id, band_leds, blank_leds, prog)
+                # When blank gap exceeds the 8-LED strip length, dark stretch lasts longer than strip width ratio.
+                if blank_leds >= 12:
+                    assert max(dark_runs) >= 600, (fam.family_id, band_leds, blank_leds, dark_runs)
+
+                # Notch tone-mapping sees full dark gap too for representative G=12 case.
+                if fam.family_id == "claude" and band_leds == 4 and blank_leds == 12:
+                    all_black_seen = False
+                    for _ms, fr in frames:
+                        if all(rgb == (0, 0, 0) for rgb in fr):
+                            rgba = [(0.0, 0.0, 0.0, 0.0)] * 8
+                            notch = [
+                                tone_mapped_led_color(
+                                    *blended_led_color_at_x(rgba, (idx + 0.5) * 10.0, 10.0),
+                                    boost=LED_CORE_BOOST,
+                                    alpha_scale=0.92,
+                                )
+                                for idx in range(8)
+                            ]
+                            assert all(px == (0.0, 0.0, 0.0, 0.0) for px in notch)
+                            all_black_seen = True
+                            break
+                    assert all_black_seen
+
+    # Dot (2 LEDs), including gaps well beyond 2 LEDs (4, 8, 24).
+    ctrl2 = _wasm_controller(2)
+    for fam in (defaults[1], defaults[2], fallback):
+        for band_leds in (1, 2, 4):
+            for blank_leds in (1, 2, 4, 8, 24):
+                prog2 = working_model_program(
+                    (fam,),
+                    led_count=2,
+                    cycle_seconds=2.0,
+                    band_leds=band_leds,
+                    blank_leds=blank_leds,
+                )
+                validate_led_text(prog2)
+                ctrl2.reset(0)
+                assert ctrl2.parse(prog2, 0).ok, (fam.family_id, band_leds, blank_leds, prog2)
+                frames = [(ms, ctrl2.step(ms)) for ms in range(0, 4201, 10)]
+                assert any(all(rgb == (0, 0, 0) for rgb in fr) for _, fr in frames)
+                assert any(any(max(rgb) > 0 for rgb in fr) for _, fr in frames)
+                if blank_leds >= 8:
+                    dark_streak = 0
+                    max_dark = 0
+                    for _, fr in frames:
+                        if all(rgb == (0, 0, 0) for rgb in fr):
+                            dark_streak += 10
+                            max_dark = max(max_dark, dark_streak)
+                        else:
+                            dark_streak = 0
+                    assert max_dark >= 1000
+
+
+def test_speed_lap_timing_clamps_and_no_duplicate_setting():
+    settings = ModelColorSettings()
+    assert settings.cycle_seconds == DEFAULT_MODEL_CYCLE_SECONDS == 2.0
+    as_dict = settings.to_dict()
+    assert "cycle_seconds" in as_dict
+    assert not any(
+        k in as_dict for k in ("speed", "speed_seconds", "lap_seconds")
+    )
+
+    assert normalize_model_cycle_seconds(0.1) == MIN_MODEL_CYCLE_SECONDS == 0.5
+    assert normalize_model_cycle_seconds(99.0) == MAX_MODEL_CYCLE_SECONDS == 30.0
+    for invalid in (None, True, False, "2.5", float("nan"), float("inf")):
+        assert normalize_model_cycle_seconds(invalid) == 2.0
+
+    claude = settings.resolve_family("claude-opus-4-6")
+    ctrl8 = _wasm_controller(8)
+    for cyc in (1.0, 2.0, 4.0):
+        for gap in (0, 8):
+            prog = working_model_program(
+                (claude,),
+                led_count=8,
+                cycle_seconds=cyc,
+                band_leds=4,
+                blank_leds=gap,
+            )
+            ctrl8.reset(0)
+            assert ctrl8.parse(prog, 0).ok
+            rises: list[int] = []
+            prev_lit = True if max(ctrl8.step(0)[0]) > 0 else False
+            for ms in range(10, int(cyc * 4200), 10):
+                lit0 = max(ctrl8.step(ms)[0]) > 0
+                if lit0 and not prev_lit:
+                    rises.append(ms)
+                prev_lit = lit0
+            assert len(rises) >= 2, (cyc, gap, rises)
+            period = rises[1] - rises[0]
+            assert abs(period - round(cyc * 1000)) <= 60, (cyc, gap, rises, period)
+
+
+@pytest.mark.parametrize("led_count", [8, 2])
+def test_multi_model_with_saturation_blank_gap_and_speed_turns_without_mixing(led_count):
+    settings = AgentMonitorSettings(
+        model_colors=ModelColorSettings(
+            cycle_seconds=2.0,
+            band_leds=4,
+            blank_leds=12,
+            saturation_percent=50,
+        )
+    )
+    statuses = (
+        _status(agent_id="g1", mode=AgentMode.WORKING, model="gemini-2.5-pro"),
+        _status(agent_id="c1", mode=AgentMode.LONG_TASK_PROGRESS, model="claude-sonnet-4"),
+    )
+    prog = program_for_agent_snapshot(
+        AgentMode.WORKING,
+        statuses,
+        settings=settings,
+        led_count=led_count,
+    )
+    validate_led_text(prog)
+    # Desaturated colors appear, raw full-saturation colors do not.
+    assert adjust_hex_saturation("#D97757", 50) in prog
+    assert adjust_hex_saturation("#3186FF", 50) in prog
+    assert "#D97757" not in prog
+    assert "#3186FF" not in prog
+
+    claude_refs = {
+        "claude": _hex_to_rgb(adjust_hex_saturation("#D97757", 50)),
+        "claude_hi": _hex_to_rgb(adjust_hex_saturation("#FAF9F5", 50)),
+    }
+    gemini_refs = {
+        "g_blue": _hex_to_rgb(adjust_hex_saturation("#3186FF", 50)),
+        "g_red": _hex_to_rgb(adjust_hex_saturation("#FC413D", 50)),
+        "g_yellow": _hex_to_rgb(adjust_hex_saturation("#FBBC04", 50)),
+        "g_green": _hex_to_rgb(adjust_hex_saturation("#00B95C", 50)),
+    }
+
+    ctrl = _wasm_controller(led_count)
+    ctrl.reset(0)
+    assert ctrl.parse(prog, 0).ok
+    frames = {ms: ctrl.step(ms) for ms in range(0, 6001, 20)}
+
+    # Every frame is contiguous (never two bands) and never mixes Claude & Gemini colors.
+    for ms, fr in frames.items():
+        lit = [idx for idx, rgb in enumerate(fr) if max(rgb) > 0]
+        assert not lit or lit == list(range(lit[0], lit[-1] + 1)), f"Non-contiguous at {ms}ms: {lit}"
+
+    # Full dark gap sits between Turn 1 (0..2000ms) and Turn 2 (2000..4000ms), and Turn 2 -> Turn 3 (4000ms).
+    assert all(rgb == (0, 0, 0) for rgb in frames[1900])
+    assert all(rgb == (0, 0, 0) for rgb in frames[3900])
+
+    # Turn 1 hits Claude colors (never Gemini blue/green); Turn 2 hits Gemini blue/green/yellow (never Claude terracotta).
+    def hit_in_window(target: tuple[int, int, int], start_ms: int, end_ms: int) -> bool:
+        return any(
+            _rgb_l1(rgb, target) <= 12
+            for ms in range(start_ms, end_ms, 20)
+            for rgb in frames[ms]
+        )
+
+    assert hit_in_window(claude_refs["claude"], 0, 1800)
+    assert not hit_in_window(gemini_refs["g_blue"], 0, 1900)
+    assert not hit_in_window(gemini_refs["g_green"], 0, 1900)
+
+    assert hit_in_window(gemini_refs["g_blue"], 2000, 3800)
+    assert hit_in_window(gemini_refs["g_green"], 2000, 3800)
+    assert not hit_in_window(claude_refs["claude"], 2000, 3900)
+
+    assert hit_in_window(claude_refs["claude"], 4000, 5800)
+    assert not hit_in_window(gemini_refs["g_blue"], 4000, 5900)
+
+
+def test_stage6_worst_case_hardware_limits_and_single_family_fidelity():
+    controllers = {8: _wasm_controller(8), 2: _wasm_controller(2)}
+    ten = tuple(
+        ModelColorFamily(
+            family_id=f"model-{idx}",
+            name=f"Model {idx}",
+            matches=(f"model-{idx}",),
+            palette=(f"#{(idx * 29) % 256:02X}80FF", "#FFFFFF"),
+        )
+        for idx in range(10)
+    )
+    rainbow = ModelColorFamily(
+        "rainbow",
+        "Rainbow",
+        ("rainbow",),
+        ("#FF0000", "#FF7700", "#FFFF00", "#00FF00", "#00FFFF", "#0000FF", "#7700FF", "#FF00FF"),
+    )
+
+    # Single-model 8-color custom rainbow honors every allowed setting in full (no pulse fallback).
+    for led_count in (8, 2):
+        ctrl = controllers[led_count]
+        for band_leds in range(1, 9):
+            for blank_leds in (0, 1, 24):
+                for cycle_seconds in (0.5, 30.0):
+                    for saturation in (0, 50, 100):
+                        for brightness in (255, 128):
+                            prog = working_model_program(
+                                (rainbow,),
+                                led_count=led_count,
+                                cycle_seconds=cycle_seconds,
+                                band_leds=band_leds,
+                                blank_leds=blank_leds,
+                                saturation_percent=saturation,
+                                brightness=brightness,
+                            )
+                            assert len(prog.encode("utf-8")) <= MAX_LED_BYTES
+                            assert len(prog.splitlines()) <= MAX_LED_LINES
+                            assert "pulse" not in prog
+                            validate_led_text(prog)
+                            ctrl.reset(0)
+                            assert ctrl.parse(prog, 0).ok
+
+    # Multi-family worst cases (1..10 families, clamp extremes, dimmed brightness).
+    for led_count in (8, 2):
+        ctrl = controllers[led_count]
+        for family_count in (1, 2, 3, 4, 5, 10):
+            for band_leds in range(1, 9):
+                for blank_leds in (0, 1, 8, 24):
+                    for cycle_seconds in (0.5, 2.0, 30.0):
+                        for saturation in (0, 50, 100):
+                            for brightness in (255, 128):
+                                prog = working_model_program(
+                                    ten[:family_count],
+                                    led_count=led_count,
+                                    cycle_seconds=cycle_seconds,
+                                    band_leds=band_leds,
+                                    blank_leds=blank_leds,
+                                    saturation_percent=saturation,
+                                    brightness=brightness,
+                                )
+                                assert len(prog.encode("utf-8")) <= MAX_LED_BYTES
+                                assert len(prog.splitlines()) <= MAX_LED_LINES
+                                validate_led_text(prog)
+                                ctrl.reset(0)
+                                assert ctrl.parse(prog, 0).ok
+                                # First family in config order is always kept; trailing families drop last.
+                                expected_first = adjust_hex_saturation(ten[0].palette[0], saturation)
+                                assert expected_first in prog
+                                if saturation == 100:
+                                    kept_positions = [
+                                        prog.find(fam.palette[0])
+                                        for fam in ten[:family_count]
+                                        if fam.palette[0] in prog
+                                    ]
+                                    assert kept_positions == sorted(kept_positions)
+
+
+def test_stage6_settings_persistence_backward_compat_and_invalid_recovery(tmp_path):
+    path = tmp_path / "settings.json"
+    external_holds = ExternalHoldSettings(
+        processes=(ProcessHoldSource(pattern="pytest", match="command", enabled=True),),
+        files=(FileHoldSource(path="/tmp/build.lock", max_age_seconds=60.0, enabled=True),),
+        poll_interval_seconds=12.0,
+    )
+    original = AgentMonitorSettings(
+        sleep_prevention_policy=SLEEP_PREVENTION_ALWAYS,
+        sleep_prevention_grace_seconds=420.0,
+        sleep_prevention_min_battery_percent=35.0,
+        sleep_prevention_external_holds=external_holds,
+        dark_hours=DarkHours(enabled=True, start_minute=120, end_minute=300),
+        model_colors=ModelColorSettings(
+            enabled=True,
+            cycle_seconds=4.5,
+            band_leds=6,
+            blank_leds=12,
+            saturation_percent=40,
+            fallback=("#112233",),
+        ),
+    )
+    save_settings(original, path)
+    loaded = load_settings(path)
+    assert loaded.model_colors == original.model_colors
+    assert loaded.sleep_prevention_policy == SLEEP_PREVENTION_ALWAYS
+    assert loaded.sleep_prevention_grace_seconds == 420.0
+    assert loaded.sleep_prevention_min_battery_percent == 35.0
+    assert loaded.sleep_prevention_external_holds == external_holds
+    assert loaded.dark_hours == original.dark_hours
+
+    # Backward compatibility: legacy Stage 5 JSON without blank_leds / saturation_percent defaults cleanly.
+    path.write_text(
+        json.dumps(
+            {
+                "sleep_prevention_policy": "always",
+                "sleep_prevention": {"grace_seconds": 300.0},
+                "model_colors": {
+                    "enabled": True,
+                    "cycle_seconds": 3.0,
+                    "band_leds": 5,
+                    "fallback": ["#00E5FF"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy = load_settings(path)
+    assert legacy.model_colors.blank_leds == DEFAULT_MODEL_BLANK_LEDS == 0
+    assert legacy.model_colors.saturation_percent == DEFAULT_MODEL_SATURATION_PERCENT == 100
+    assert legacy.model_colors.cycle_seconds == 3.0
+    assert legacy.model_colors.band_leds == 5
+    assert legacy.sleep_prevention_policy == "always"
+    assert legacy.sleep_prevention_grace_seconds == 300.0
+
+    # Wrongly typed, non-finite, and out-of-range values recover cleanly.
+    assert normalize_model_blank_leds(-5) == MIN_MODEL_BLANK_LEDS == 0
+    assert normalize_model_blank_leds(999) == MAX_MODEL_BLANK_LEDS == 24
+    assert normalize_model_saturation_percent(-10) == MIN_MODEL_SATURATION_PERCENT == 0
+    assert normalize_model_saturation_percent(150) == MAX_MODEL_SATURATION_PERCENT == 100
+    for bad in (None, True, False, "bad", [], {}, float("nan"), float("inf")):
+        assert normalize_model_blank_leds(bad) == 0
+        assert normalize_model_saturation_percent(bad) == 100
+
+    for bad_blank, expected_blank in (
+        ("oops", 0),
+        (True, 0),
+        (None, 0),
+        ([], 0),
+        (-3, 0),
+        (50, 24),
+    ):
+        path.write_text(
+            json.dumps({"model_colors": {"blank_leds": bad_blank, "saturation_percent": "bad"}}),
+            encoding="utf-8",
+        )
+        recovered = load_settings(path).model_colors
+        assert recovered.blank_leds == expected_blank
+        assert recovered.saturation_percent == 100
+
+    path.write_text(
+        json.dumps({"model_colors": {"blank_leds": 10, "saturation_percent": 180}}),
+        encoding="utf-8",
+    )
+    clamped = load_settings(path).model_colors
+    assert clamped.blank_leds == 10
+    assert clamped.saturation_percent == 100
+
+    # Strict editor parser validation.
+    valid_json = json.dumps([f.to_dict() for f in default_model_color_families()])
+    parsed = parse_model_colors_editor_input(
+        enabled=True,
+        cycle_text="2.5",
+        band_leds_text="5",
+        blank_leds_text="30",
+        saturation_percent=45,
+        fallback_text="#00E5FF",
+        families_json=valid_json,
+    )
+    assert parsed.blank_leds == 24
+    assert parsed.saturation_percent == 45
+
+    for bad_blank in ("2.5", "abc", True):
+        with pytest.raises(ValueError):
+            parse_model_colors_editor_input(
+                enabled=True,
+                cycle_text="2",
+                blank_leds_text=bad_blank,
+                saturation_percent=50,
+                fallback_text="#00E5FF",
+                families_json=valid_json,
+            )
+
+    for bad_sat in ("abc", "nan", True):
+        with pytest.raises(ValueError):
+            parse_model_colors_editor_input(
+                enabled=True,
+                cycle_text="2",
+                blank_leds_text="0",
+                saturation_percent=bad_sat,
+                fallback_text="#00E5FF",
+                families_json=valid_json,
+            )

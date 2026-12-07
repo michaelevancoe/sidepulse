@@ -75,6 +75,9 @@ from AppKit import (  # noqa: E402
     NSMenu,
     NSPasteboard,
     NSPasteboardTypeString,
+    NSSlider,
+    NSStepper,
+    NSTextField,
     NSView,
     NSWindow,
 )
@@ -2448,6 +2451,245 @@ class ModelColorsUITests(StatusBarTestCase):
                 view.cacheDisplayInRect_toBitmapImageRep_(bounds, rep)
                 self.assertGreater(rep.pixelsWide(), 0)
                 self.assertGreater(rep.pixelsHigh(), 0)
+
+    def test_stage6_controls_labels_defaults_ranges_persistence_and_drag_behavior(self):
+        tabs = self.target.settings_fields["tabs"]
+        tabs.selectTabViewItemWithIdentifier_("animations")
+        animations_view = tabs.selectedTabViewItem().view()
+
+        label_texts = {
+            str(view.stringValue())
+            for view in walk_views(animations_view)
+            if isinstance(view, NSTextField) and not view.isEditable()
+        }
+        for expected_label in ("Color saturation", "Blank gap", "Speed", "s / lap"):
+            self.assertIn(expected_label, label_texts)
+
+        sat_slider = self.target.settings_fields["model_colors_saturation_slider"]
+        sat_value = self.target.settings_fields["model_colors_saturation_value"]
+        blank_field = self.target.settings_fields["model_colors_blank_leds"]
+        blank_stepper = self.target.settings_fields["model_colors_blank_stepper"]
+        cycle_field = self.target.settings_fields["model_colors_cycle_seconds"]
+        cycle_stepper = self.target.settings_fields["model_colors_cycle_stepper"]
+        help_label = self.target.settings_fields["model_colors_band_help"]
+
+        self.assertIsInstance(sat_slider, NSSlider)
+        self.assertIsInstance(blank_stepper, NSStepper)
+        self.assertIsInstance(cycle_stepper, NSStepper)
+        self.assertEqual(sat_slider.minValue(), 0.0)
+        self.assertEqual(sat_slider.maxValue(), 100.0)
+        self.assertEqual(int(round(sat_slider.doubleValue())), 100)
+        self.assertEqual(str(sat_value.stringValue()), "100%")
+        self.assertEqual(blank_stepper.minValue(), 0.0)
+        self.assertEqual(blank_stepper.maxValue(), 24.0)
+        self.assertEqual(str(blank_field.stringValue()), "0")
+        self.assertEqual(int(blank_stepper.integerValue()), 0)
+        self.assertEqual(cycle_stepper.minValue(), 0.5)
+        self.assertEqual(cycle_stepper.maxValue(), 30.0)
+        self.assertEqual(cycle_stepper.increment(), 0.5)
+        self.assertEqual(str(cycle_field.stringValue()), "2")
+        self.assertEqual(float(cycle_stepper.doubleValue()), 2.0)
+        self.assertIn("512-byte / 20-line", str(help_label.stringValue()))
+
+        # Continuous drag updates readout without calling save_settings until mouse release.
+        with patch.object(sb, "_is_continuous_slider_drag", return_value=True):
+            sat_slider.setDoubleValue_(45.0)
+            self.target.setModelColorSaturation_(sat_slider)
+            self.assertEqual(str(sat_value.stringValue()), "45%")
+            self.assertEqual(self.saved, [])
+
+        # Release commits saturation to settings.
+        sat_slider.setDoubleValue_(45.0)
+        self.target.setModelColorSaturation_(sat_slider)
+        self.assertEqual(self.saved[-1].model_colors.saturation_percent, 45)
+        self.assertEqual(str(sat_value.stringValue()), "45%")
+
+        # Blank gap stepper and clamping [0, 24], plus invalid rejection.
+        blank_stepper.setIntegerValue_(12)
+        self.target.stepModelColorBlankLeds_(blank_stepper)
+        self.assertEqual(self.saved[-1].model_colors.blank_leds, 12)
+        self.assertEqual(str(blank_field.stringValue()), "12")
+
+        for typed, expected in (("-3", 0), ("99", 24)):
+            blank_field.selectText_(None)
+            blank_field.currentEditor().setString_(typed)
+            self.target.settings_window.makeFirstResponder_(None)
+            self.assertEqual(self.saved[-1].model_colors.blank_leds, expected)
+            self.assertEqual(str(blank_field.stringValue()), str(expected))
+
+        count_before = len(self.saved)
+        for bad in ("2.5", "abc", "nan"):
+            blank_field.selectText_(None)
+            blank_field.currentEditor().setString_(bad)
+            self.target.settings_window.makeFirstResponder_(None)
+            self.assertEqual(len(self.saved), count_before)
+
+        # Speed stepper updates existing cycle_seconds (no duplicate setting).
+        cycle_stepper.setDoubleValue_(2.5)
+        self.target.stepModelColorCycle_(cycle_stepper)
+        self.assertEqual(self.saved[-1].model_colors.cycle_seconds, 2.5)
+        self.assertEqual(str(cycle_field.stringValue()), "2.5")
+
+        # Model Colors editor exposes matching stock controls and Reset Defaults restores all three.
+        self.target.show_model_colors_editor()
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.model_colors_editor_window.orderOut_, None)
+        self.assert_controls_are_wired(self.target.model_colors_editor_window)
+        self.assertIsInstance(self.target.model_colors_editor_saturation_slider, NSSlider)
+        self.assertIsInstance(self.target.model_colors_editor_blank_stepper, NSStepper)
+        self.assertIsInstance(self.target.model_colors_editor_cycle_stepper, NSStepper)
+        self.assertEqual(int(round(self.target.model_colors_editor_saturation_slider.doubleValue())), 45)
+        self.assertEqual(str(self.target.model_colors_editor_saturation_value.stringValue()), "45%")
+        self.assertEqual(str(self.target.model_colors_editor_blank_leds.stringValue()), "24")
+        self.assertEqual(str(self.target.model_colors_editor_cycle_seconds.stringValue()), "2.5")
+
+        self.target.reset_model_colors_editor_defaults()
+        self.assertEqual(int(round(self.target.model_colors_editor_saturation_slider.doubleValue())), 100)
+        self.assertEqual(str(self.target.model_colors_editor_saturation_value.stringValue()), "100%")
+        self.assertEqual(str(self.target.model_colors_editor_blank_leds.stringValue()), "0")
+        self.assertEqual(str(self.target.model_colors_editor_cycle_seconds.stringValue()), "2")
+
+    def test_live_preview_updates_in_settings_and_editor_with_timeout_stop_and_no_side_effects(self):
+        from sidepulse.model_colors import adjust_hex_saturation
+
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.stop_model_preview_timer)
+        self.addCleanup(self.target.virtual_status_device.hide)
+        self.target.settings = AgentMonitorSettings().with_virtual_status_device(True)
+        self.target.refresh_settings_window()
+
+        tabs = self.target.settings_fields["tabs"]
+        tabs.selectTabViewItemWithIdentifier_("animations")
+        primary = self.target.settings_fields["model_colors_preview_primary"]
+        for idx in range(primary.numberOfItems()):
+            if str(primary.itemAtIndex_(idx).representedObject()) == "claude":
+                primary.selectItemAtIndex_(idx)
+                break
+
+        virtual = make_device("SidePulse Notch", device_id=sb.VIRTUAL_DEVICE_ID)
+        daemon_calls = []
+        clock_now = [100.0]
+
+        def fake_daemon(cmd, **_kw):
+            daemon_calls.append(cmd)
+            if cmd["type"] == "start_model_preview":
+                return {
+                    "ok": True,
+                    "model_preview": {
+                        "active": True,
+                        "id": len(daemon_calls),
+                        "label": cmd["label"],
+                        "remaining_seconds": 10.0,
+                        "end_reason": "",
+                    },
+                }
+            return {"ok": True, "stopped": True}
+
+        with (
+            patch.object(sb, "daemon_command", side_effect=fake_daemon),
+            patch.object(self.target, "status_bar_devices", return_value=[virtual]),
+            patch.object(sb.time, "monotonic", side_effect=lambda: clock_now[0]),
+        ):
+            # 1. Start preview in main Animations tab.
+            self.target.settings_buttons["model_colors_preview_start"].performClick_(None)
+            self.assertEqual(len(daemon_calls), 1)
+            self.assertEqual(self.target.model_preview_until, 110.0)
+            self.assertIn("#D97757", daemon_calls[-1]["program_8"])
+
+            # Live drag on saturation slider pushes updated desaturated preview WITHOUT saving settings,
+            # and restarts the 10s window.
+            sat_slider = self.target.settings_fields["model_colors_saturation_slider"]
+            clock_now[0] = 104.0
+            saved_before = len(self.saved)
+            with patch.object(sb, "_is_continuous_slider_drag", return_value=True):
+                sat_slider.setDoubleValue_(50.0)
+                self.target.setModelColorSaturation_(sat_slider)
+            self.assertEqual(len(self.saved), saved_before)
+            self.assertEqual(len(daemon_calls), 2)
+            self.assertEqual(self.target.model_preview_until, 114.0)
+            pale_claude = adjust_hex_saturation("#D97757", 50)
+            self.assertIn(pale_claude, daemon_calls[-1]["program_8"])
+            self.assertIn(pale_claude, self.target.virtual_status_device.view.current_program)
+
+            # Committing saturation, blank gap, and speed updates live preview each time.
+            clock_now[0] = 105.0
+            sat_slider.setDoubleValue_(0.0)
+            self.target.setModelColorSaturation_(sat_slider)
+            gray_claude = adjust_hex_saturation("#D97757", 0)
+            self.assertIn(gray_claude, daemon_calls[-1]["program_8"])
+            self.assertEqual(self.target.model_preview_until, 115.0)
+
+            clock_now[0] = 106.0
+            blank_stepper = self.target.settings_fields["model_colors_blank_stepper"]
+            blank_stepper.setIntegerValue_(12)
+            self.target.stepModelColorBlankLeds_(blank_stepper)
+            self.assertIn(gray_claude, daemon_calls[-1]["program_8"])
+            self.assertNotIn("roll ", daemon_calls[-1]["program_8"])
+            self.assertEqual(self.target.model_preview_until, 116.0)
+
+            clock_now[0] = 107.0
+            cycle_stepper = self.target.settings_fields["model_colors_cycle_stepper"]
+            cycle_stepper.setDoubleValue_(4.0)
+            self.target.stepModelColorCycle_(cycle_stepper)
+            self.assertEqual(self.target.model_preview_until, 117.0)
+            self.assertIn(gray_claude, self.target.virtual_status_device.view.current_program)
+
+            # Preview still finishes automatically after the restarted 10s window expires.
+            clock_now[0] = 127.1
+            self.target.tickModelColorsPreview_(None)
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "finished"})
+
+            # 2. Live preview updates inside Model Colors editor never persist settings until Save.
+            self.target.show_model_colors_editor()
+            self.addCleanup(self.target.model_colors_editor_window.orderOut_, None)
+            self.saved.clear()
+            daemon_calls.clear()
+
+            editor_primary = self.target.model_colors_editor_preview_primary
+            for idx in range(editor_primary.numberOfItems()):
+                if str(editor_primary.itemAtIndex_(idx).representedObject()) == "gemini":
+                    editor_primary.selectItemAtIndex_(idx)
+                    break
+
+            clock_now[0] = 200.0
+            self.target.model_colors_editor_preview_start.performClick_(None)
+            self.assertEqual(self.saved, [])
+            self.assertEqual(len(daemon_calls), 1)
+            self.assertEqual(self.target.model_preview_until, 210.0)
+
+            clock_now[0] = 203.0
+            self.target.model_colors_editor_saturation_slider.setDoubleValue_(50.0)
+            self.target.setModelColorsEditorSaturation_(
+                self.target.model_colors_editor_saturation_slider
+            )
+            pale_gemini = adjust_hex_saturation("#3186FF", 50)
+            self.assertIn(pale_gemini, daemon_calls[-1]["program_8"])
+            self.assertIn(pale_gemini, self.target.virtual_status_device.view.current_program)
+            self.assertEqual(self.target.model_preview_until, 213.0)
+            self.assertEqual(self.saved, [])
+
+            clock_now[0] = 204.0
+            self.target.model_colors_editor_blank_stepper.setIntegerValue_(10)
+            self.target.stepModelColorsEditorBlankLeds_(
+                self.target.model_colors_editor_blank_stepper
+            )
+            self.assertNotIn("roll ", daemon_calls[-1]["program_8"])
+            self.assertEqual(self.target.model_preview_until, 214.0)
+
+            clock_now[0] = 205.0
+            self.target.model_colors_editor_cycle_stepper.setDoubleValue_(3.0)
+            self.target.stepModelColorsEditorCycle_(
+                self.target.model_colors_editor_cycle_stepper
+            )
+            self.assertEqual(self.target.model_preview_until, 215.0)
+            self.assertEqual(self.saved, [])
+
+            # Stop button ends editor preview cleanly.
+            self.target.model_colors_editor_preview_stop.performClick_(None)
+            self.assertFalse(self.target.model_preview_active)
+            self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "stopped"})
+            self.assertEqual(self.saved, [])
 
 
 if __name__ == "__main__":

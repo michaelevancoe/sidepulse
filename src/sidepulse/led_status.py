@@ -242,6 +242,8 @@ def program_for_agent_snapshot(
             led_count=led_count,
             cycle_seconds=settings.model_colors.cycle_seconds,
             band_leds=settings.model_colors.band_leds,
+            blank_leds=settings.model_colors.blank_leds,
+            saturation_percent=settings.model_colors.saturation_percent,
             brightness=brightness,
         )
 
@@ -250,6 +252,8 @@ def program_for_agent_snapshot(
         led_count=led_count,
         cycle_seconds=settings.model_colors.cycle_seconds,
         band_leds=settings.model_colors.band_leds,
+        blank_leds=settings.model_colors.blank_leds,
+        saturation_percent=settings.model_colors.saturation_percent,
         brightness=brightness,
     )
 
