@@ -12,12 +12,16 @@ from typing import Any
 from .battery import DEFAULT_POWER_CHANGE_PREVIEW_SECONDS
 from .model_colors import (
     DEFAULT_MODEL_BAND_LEDS,
+    DEFAULT_MODEL_BLANK_LEDS,
     DEFAULT_MODEL_CYCLE_SECONDS,
+    DEFAULT_MODEL_SATURATION_PERCENT,
     ModelColorFamily,
     ModelColorSettings,
     default_model_color_families,
     normalize_model_band_leds,
+    normalize_model_blank_leds,
     normalize_model_cycle_seconds,
+    normalize_model_saturation_percent,
 )
 from .models import AgentMode
 from .session_actions import SESSION_OPEN_CHOICES, SESSION_OPEN_TERMINAL, is_t3_origin
@@ -1088,6 +1092,29 @@ class AgentMonitorSettings:
             model_colors=replace(
                 self.model_colors,
                 band_leds=normalize_model_band_leds(band_leds),
+            ),
+        )
+
+    def with_model_color_blank_leds(self, blank_leds: int) -> "AgentMonitorSettings":
+        return replace(
+            self,
+            model_colors=replace(
+                self.model_colors,
+                blank_leds=normalize_model_blank_leds(blank_leds),
+            ),
+        )
+
+    def with_model_color_saturation_percent(
+        self,
+        saturation_percent: int,
+    ) -> "AgentMonitorSettings":
+        return replace(
+            self,
+            model_colors=replace(
+                self.model_colors,
+                saturation_percent=normalize_model_saturation_percent(
+                    saturation_percent
+                ),
             ),
         )
 
