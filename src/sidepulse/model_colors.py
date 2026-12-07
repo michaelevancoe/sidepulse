@@ -30,9 +30,11 @@ MAX_MODEL_SATURATION_PERCENT = 100
 DEFAULT_MODEL_PREVIEW_SECONDS = 10.0
 MAX_MODEL_PREVIEW_SECONDS = 60.0
 MODEL_BAND_HELP_TEXT = (
-    "Band LEDs stay lit; Blank gap adds dark LEDs so a band exits fully before the next "
-    "enters within each lap. Multiple active models may use coarser steps, shorter bands, "
-    "or fewer trailing families to stay within the 512-byte / 20-line device limit."
+    "Band LEDs stay lit. Speed sets how fast the band travels (s per 8 LEDs); "
+    "Blank gap adds dark time after the band leaves without changing travel speed. "
+    "Gap 0 is the continuous wraparound ring (next band enters before the current one "
+    "fully leaves); 1+ makes each band fully leave first. Multiple models stay traveling "
+    "via coarser steps, shorter bands, or dropping trailing families (512-byte / 20-line limit)."
 )
 DEFAULT_FALLBACK_PALETTE = ("#00E5FF",)
 FALLBACK_MODEL_FAMILY_ID = "fallback"
@@ -986,18 +988,70 @@ def _sweep_band_for_device(
     return [adjust_hex_saturation(color, saturation_percent) for color in band]
 
 
-def _sweep_frames(
+def _gap_sweep_positions(
+    band_len: int,
+    led_count: int,
+    stride: int,
+) -> tuple[list[int], bool]:
+    """Return monotonically increasing head positions from left entry through full exit.
+
+    Returns ``(positions, needs_none_easing)`` where the final position is always
+    ``led_count + band_len - 1`` (all LEDs off). At least two lit positions are
+    produced so every band visibly travels left-to-right rather than pulsing in place.
+    """
+    exit_head = led_count + band_len - 1
+    step = max(1, int(stride))
+    if led_count == 2:
+        if step == 1:
+            return list(range(0, exit_head + 1)), False
+        if band_len >= 3:
+            positions = list(range(0, exit_head, step))
+            if positions[-1] != exit_head - 1:
+                if exit_head - 1 - positions[-1] < step and len(positions) > 1:
+                    positions[-1] = exit_head - 1
+                else:
+                    positions.append(exit_head - 1)
+            positions.append(exit_head)
+            return positions, False
+        if band_len == 2:
+            return [0, 2, 3], False
+        return [0, 1, 2], False
+
+    if step <= band_len:
+        positions = list(range(step - 1, exit_head, step))
+        if not positions or positions[-1] < exit_head:
+            positions.append(exit_head)
+        if len(positions) < 3:
+            return [], False
+        return positions, False
+
+    first_head = band_len - 1
+    last_lit_head = led_count - 1
+    span = last_lit_head - first_head
+    if span <= 0:
+        return [], False
+    num_intervals = max(1, (span + step - 1) // step)
+    raw = [first_head + round(span * i / num_intervals) for i in range(num_intervals + 1)]
+    dedup: list[int] = []
+    for head in raw:
+        if not dedup or head > dedup[-1]:
+            dedup.append(head)
+    if len(dedup) < 2:
+        return [], False
+    dedup.append(exit_head)
+    needs_none = any(
+        dedup[idx] - dedup[idx - 1] > band_len
+        for idx in range(1, len(dedup) - 1)
+    )
+    return dedup, needs_none
+
+
+def _gap_frames_from_positions(
     band: Sequence[str],
     led_count: int,
-    *,
-    stride: int = 1,
+    positions: Sequence[int],
 ) -> list[list[str]]:
-    """Return non-wrapping left-to-right frames from entry through full exit."""
     band_len = len(band)
-    step = max(1, min(int(stride), band_len))
-    positions = list(range(step - 1, led_count + band_len - 1, step))
-    if not positions or positions[-1] < led_count + band_len - 1:
-        positions.append(led_count + band_len - 1)
     frames: list[list[str]] = []
     for head in positions:
         frame = ["#000000"] * led_count
@@ -1007,186 +1061,65 @@ def _sweep_frames(
             if 0 <= pos < led_count:
                 frame[pos] = color
         frames.append(frame)
-    if any(color != "#000000" for color in frames[-1]):
-        frames.append(["#000000"] * led_count)
     return frames
 
 
-def _encode_sweep_frame(
+def _encode_gap_frame(
     prev: Sequence[str],
     curr: Sequence[str],
     dur_str: str,
+    *,
+    easing: str = "",
+    delay_str: str = "",
 ) -> str:
+    timing = " ".join(part for part in (dur_str, easing, delay_str) if part)
     if all(color == "#000000" for color in curr):
-        return f"off {dur_str}"
+        return f"off {timing}"
+
+    candidates: list[str] = []
     last_lit = max(idx for idx, color in enumerate(curr) if color != "#000000")
     pos_tokens = list(curr[: last_lit + 1])
     if len(pos_tokens) == 1:
         pos_tokens = [pos_tokens[0], "#000000"]
-    opt_pos = " ".join(pos_tokens) + f" {dur_str}"
+    candidates.append(" ".join(pos_tokens) + f" {timing}")
+
     diffs = [
         f"{idx}:{color}"
         for idx, (old, color) in enumerate(zip(prev, curr))
         if old != color
     ]
-    if not diffs:
-        return f"0:{curr[0]} {dur_str}"
-    opt_idx = " ".join(diffs) + f" {dur_str}"
-    return opt_idx if len(opt_idx) <= len(opt_pos) else opt_pos
+    if diffs:
+        candidates.append(" ".join(diffs) + f" {timing}")
+    else:
+        candidates.append(f"0:{curr[0]} {timing}")
 
+    lit_tokens = [f"{idx}:{color}" for idx, color in enumerate(curr) if color != "#000000"]
+    candidates.append(f"off {timing};" + " ".join(lit_tokens) + f" {timing}")
 
-def _render_family_gap_sweep(
-    band: Sequence[str],
-    *,
-    led_count: int,
-    cycle_ms: int,
-    blank_leds: int,
-    stride: int = 1,
-    pack: bool = False,
-    first_family: bool = True,
-) -> list[str]:
-    """Render one family's non-wrapping sweep + off blank stretch within cycle_ms."""
-    frames = _sweep_frames(band, led_count, stride=stride)
-    step_count = len(frames)
-    visible_slots = led_count + len(band)
-    total_slots = visible_slots + blank_leds
-    target_blank_ms = max(20, round(cycle_ms * blank_leds / total_slots))
-    target_visible_ms = max(step_count * 17, cycle_ms - target_blank_ms)
-    step_ms = max(17, round(target_visible_ms / step_count))
-    leading_off_ms = 17 if first_family else 0
-    blank_ms = max(17, cycle_ms - step_ms * step_count - leading_off_ms)
-    dur_str = _format_led_ms(step_ms)
-
-    prev = ["#000000"] * led_count
-    lines: list[str] = ["off"] if first_family else []
-    idx = 0
-    while idx < step_count:
-        curr = frames[idx]
-        if not pack or all(color == "#000000" for color in curr):
-            lines.append(_encode_sweep_frame(prev, curr, dur_str))
-            prev = list(curr)
-            idx += 1
-            continue
-        first_diffs = [
-            (led_idx, color)
-            for led_idx, (old, color) in enumerate(zip(prev, curr))
-            if old != color
+    lit_colors = [color for color in curr if color != "#000000"]
+    if len(lit_colors) >= 5 and len(set(lit_colors)) == 1:
+        fill = lit_colors[0]
+        off_tokens = [
+            f"{idx}:#000000"
+            for idx, color in enumerate(curr)
+            if color == "#000000"
         ]
-        used_leds = {led_idx for led_idx, _ in first_diffs}
-        segments = [(" ".join(f"{led_idx}:{color}" for led_idx, color in first_diffs), 0)]
-        cur_prev = list(curr)
-        nxt_idx = idx + 1
-        while nxt_idx < step_count and not all(
-            color == "#000000" for color in frames[nxt_idx]
-        ):
-            nxt = frames[nxt_idx]
-            nxt_diffs = [
-                (led_idx, color)
-                for led_idx, (old, color) in enumerate(zip(cur_prev, nxt))
-                if old != color
-            ]
-            nxt_leds = {led_idx for led_idx, _ in nxt_diffs}
-            if nxt_leds & used_leds:
-                break
-            used_leds |= nxt_leds
-            segments.append(
-                (
-                    " ".join(f"{led_idx}:{color}" for led_idx, color in nxt_diffs),
-                    (nxt_idx - idx) * step_ms,
-                )
-            )
-            cur_prev = list(nxt)
-            nxt_idx += 1
-        if len(segments) == 1:
-            lines.append(_encode_sweep_frame(prev, curr, dur_str))
+        if off_tokens:
+            candidates.append(f"{fill} {timing};" + " ".join(off_tokens) + f" {timing}")
         else:
-            lines.append(
-                ";".join(
-                    f"{tok} {dur_str}"
-                    if delay == 0
-                    else f"{tok} {dur_str} {_format_led_ms(delay)}"
-                    for tok, delay in segments
-                )
-            )
-        prev = cur_prev
-        idx = nxt_idx
+            candidates.append(f"{fill} {timing}")
 
-    lines.append(f"off {_format_led_ms(blank_ms)}")
-    return lines
+    return min(candidates, key=len)
 
 
-def _render_family_gap_staggered_single_pulse(
-    palette: Sequence[str],
-    *,
-    led_count: int,
-    cycle_ms: int,
-    blank_leds: int,
-    saturation_percent: int,
-    first_family: bool = True,
-) -> list[str]:
-    colors = [color for color in palette if color] or list(DEFAULT_FALLBACK_PALETTE)
-    color = adjust_hex_saturation(colors[0], saturation_percent)
-    visible_slots = led_count + 1
-    total_slots = visible_slots + blank_leds
-    blank_ms = max(20, round(cycle_ms * blank_leds / total_slots))
-    leading_off_ms = 17 if first_family else 0
-    sweep_ms = max(60, cycle_ms - blank_ms - leading_off_ms)
-    if led_count == 2:
-        pulse_ms = max(40, round(sweep_ms * 2 / 3))
-        delay_ms = max(20, sweep_ms - pulse_ms)
-        step_line = (
-            f"0:{color} {_format_led_ms(pulse_ms)} pulse;"
-            f"1:{color} {_format_led_ms(pulse_ms)} pulse {_format_led_ms(delay_ms)}"
-        )
-    else:
-        pulse_ms = max(34, round(sweep_ms * 2 / (led_count + 1)))
-        step_delay = max(17, (sweep_ms - pulse_ms) // (led_count - 1))
-        step_line = ";".join(
-            f"{idx}:{color} {_format_led_ms(pulse_ms)} pulse"
-            if idx == 0
-            else f"{idx}:{color} {_format_led_ms(pulse_ms)} pulse {_format_led_ms(idx * step_delay)}"
-            for idx in range(led_count)
-        )
-        blank_ms = max(20, cycle_ms - leading_off_ms - pulse_ms - step_delay * (led_count - 1))
-    lines = ["off"] if first_family else []
-    lines.append(step_line)
-    lines.append(f"off {_format_led_ms(blank_ms)}")
-    return lines
-
-
-def _render_family_gap_compact_pulse(
-    palette: Sequence[str],
-    *,
-    led_count: int,
-    cycle_ms: int,
-    blank_leds: int,
-    saturation_percent: int,
-    first_family: bool = True,
-) -> list[str]:
-    band_size = 2 if led_count == 2 else 4
-    band = [
-        adjust_hex_saturation(color, saturation_percent)
-        for color in _band_colors(palette, band_leds=band_size, max_leds=band_size)
-    ]
-    visible_slots = led_count + (1 if led_count == 2 else 4)
-    total_slots = visible_slots + blank_leds
-    blank_ms = max(20, round(cycle_ms * blank_leds / total_slots))
-    leading_off_ms = 17 if first_family else 0
-    sweep_ms = max(60, cycle_ms - blank_ms - leading_off_ms)
-    pulse_ms = max(40, round(sweep_ms * 2 / 3))
-    delay_ms = max(20, sweep_ms - pulse_ms)
-    p_str = _format_led_ms(pulse_ms)
-    d_str = _format_led_ms(delay_ms)
-    lines = ["off"] if first_family else []
-    if led_count == 2:
-        lines.append(f"0:{band[0]} {p_str} pulse;1:{band[1]} {p_str} pulse {d_str}")
-    else:
-        b0, b1, b2, b3 = band
-        lines.append(
-            f"{b0} {b1} {b2} {b3} {p_str} pulse;"
-            f"4:{b0} 5:{b1} 6:{b2} 7:{b3} {p_str} pulse {d_str}"
-        )
-    lines.append(f"off {_format_led_ms(blank_ms)}")
+def _split_off_lines(ms: int) -> list[str]:
+    """Split a dark pause into valid <=65535 ms `off` lines."""
+    lines: list[str] = []
+    remaining = max(17, int(ms))
+    while remaining > 0:
+        chunk = min(65000, remaining) if remaining > 65535 else remaining
+        lines.append(f"off {_format_led_ms(chunk)}")
+        remaining -= chunk
     return lines
 
 
@@ -1199,146 +1132,114 @@ def _gap_model_body(
     blank_leds: int,
     saturation_percent: int,
 ) -> str:
-    """Build a non-wrapping sweep + blank-gap program within 512B/20L budget."""
+    """Build a gap-independent non-wrapping sweep + blank-gap program within 512B/20L."""
+    # Reserve room for a prepended `brightness N\n` line (up to 15 bytes, 1 line).
     max_body_bytes = MAX_LED_BYTES - 16
     max_body_lines = MAX_LED_LINES - 1
+    per_led_ms = cycle_ms / 8.0
+    dark_ms = max(17, int(round(blank_leds * per_led_ms)))
 
-    if len(families) == 1:
-        band = _sweep_band_for_device(
-            families[0].palette,
-            band_leds=band_leds,
-            led_count=led_count,
-            saturation_percent=saturation_percent,
-        )
-        strides = [step for step in (1, 2, 3, 4) if step <= len(band)]
-        for stride in strides:
-            for pack in (False, True):
-                lines = _render_family_gap_sweep(
-                    band,
-                    led_count=led_count,
-                    cycle_ms=cycle_ms,
-                    blank_leds=blank_leds,
-                    stride=stride,
-                    pack=pack,
-                    first_family=True,
+    def build_candidate(
+        subset: Sequence[ModelColorFamily],
+        cap: int,
+        stride: int,
+    ) -> str | None:
+        lines: list[str] = ["off"]
+        for family_idx, family in enumerate(subset):
+            band = _sweep_band_for_device(
+                family.palette,
+                band_leds=cap,
+                led_count=led_count,
+                saturation_percent=saturation_percent,
+            )
+            positions, needs_none = _gap_sweep_positions(len(band), led_count, stride)
+            if not positions:
+                return None
+            frames = _gap_frames_from_positions(band, led_count, positions)
+            easing = "none" if needs_none else ""
+
+            if not needs_none:
+                durs: list[int] = []
+                prev_t = 0
+                for pos in positions:
+                    t_k = int(round((pos + 1) * per_led_ms))
+                    durs.append(max(17, t_k - prev_t))
+                    prev_t = t_k
+            else:
+                lit_count = len(positions) - 1
+                total_vis = max(
+                    lit_count * 17,
+                    int(round((led_count + len(band) - 1) * per_led_ms)),
                 )
-                lines.append("repeat")
-                candidate = "\n".join(lines)
-                if (
-                    len(candidate.encode("utf-8")) <= max_body_bytes
-                    and len(lines) <= max_body_lines
-                ):
-                    return candidate
-        return "\n".join(
-            [
-                *_render_family_gap_compact_pulse(
-                    families[0].palette,
-                    led_count=led_count,
-                    cycle_ms=cycle_ms,
-                    blank_leds=blank_leds,
-                    saturation_percent=saturation_percent,
-                    first_family=True,
-                ),
-                "repeat",
-            ]
-        )
+                durs = []
+                prev_t = 0
+                for idx in range(lit_count):
+                    t_k = int(round(total_vis * (idx + 1) / lit_count))
+                    durs.append(max(17, t_k - prev_t))
+                    prev_t = t_k
+                durs.append(0)
+
+            pre_delay_ms = 0
+            if family_idx > 0:
+                max_delay = max(0, 65535 - durs[0])
+                if dark_ms <= max_delay:
+                    pre_delay_ms = dark_ms
+                elif dark_ms <= max_delay + 65535:
+                    off_part = min(65000, dark_ms - min(max_delay, dark_ms // 2))
+                    if dark_ms - off_part > max_delay:
+                        off_part = dark_ms - max_delay
+                    lines.append(f"off {_format_led_ms(off_part)}")
+                    pre_delay_ms = dark_ms - off_part
+                else:
+                    lines.extend(_split_off_lines(dark_ms))
+
+            prev = ["#000000"] * led_count
+            for step_idx, (curr, dur) in enumerate(zip(frames, durs)):
+                if dur == 0:
+                    lines.append("off")
+                else:
+                    delay_str = (
+                        _format_led_ms(pre_delay_ms)
+                        if (step_idx == 0 and pre_delay_ms > 0)
+                        else ""
+                    )
+                    lines.append(
+                        _encode_gap_frame(
+                            prev,
+                            curr,
+                            _format_led_ms(dur),
+                            easing=easing,
+                            delay_str=delay_str,
+                        )
+                    )
+                prev = list(curr)
+
+        lines.extend(_split_off_lines(dark_ms))
+        lines.append("repeat")
+        return "\n".join(lines)
 
     band_caps: list[int] = []
     for cap in (band_leds, 4, 2, 1):
         if cap <= band_leds and cap not in band_caps:
             band_caps.append(cap)
 
+    strides = (1, 2) if led_count == 2 else (1, 2, 3, 4, 7)
     for limit in range(len(families), 0, -1):
         subset = families[:limit]
         for cap in band_caps:
-            bands = [
-                _sweep_band_for_device(
-                    family.palette,
-                    band_leds=cap,
-                    led_count=led_count,
-                    saturation_percent=saturation_percent,
-                )
-                for family in subset
-            ]
-            min_len = min(len(band) for band in bands)
-            strides = [step for step in (1, 2, 3, 4) if step <= min_len]
             for stride in strides:
-                for pack in (False, True):
-                    lines: list[str] = []
-                    for idx, band in enumerate(bands):
-                        lines.extend(
-                            _render_family_gap_sweep(
-                                band,
-                                led_count=led_count,
-                                cycle_ms=cycle_ms,
-                                blank_leds=blank_leds,
-                                stride=stride,
-                                pack=pack,
-                                first_family=(idx == 0),
-                            )
-                        )
-                    lines.append("repeat")
-                    candidate = "\n".join(lines)
-                    if (
-                        len(candidate.encode("utf-8")) <= max_body_bytes
-                        and len(lines) <= max_body_lines
-                    ):
-                        return candidate
+                candidate = build_candidate(subset, cap, stride)
+                if (
+                    candidate is not None
+                    and len(candidate.encode("utf-8")) <= max_body_bytes
+                    and len(candidate.splitlines()) <= max_body_lines
+                ):
+                    return candidate
 
-        if band_leds == 1:
-            lines = []
-            for idx, family in enumerate(subset):
-                lines.extend(
-                    _render_family_gap_staggered_single_pulse(
-                        family.palette,
-                        led_count=led_count,
-                        cycle_ms=cycle_ms,
-                        blank_leds=blank_leds,
-                        saturation_percent=saturation_percent,
-                        first_family=(idx == 0),
-                    )
-                )
-            lines.append("repeat")
-            candidate = "\n".join(lines)
-            if (
-                len(candidate.encode("utf-8")) <= max_body_bytes
-                and len(lines) <= max_body_lines
-            ):
-                return candidate
-
-        lines = []
-        for idx, family in enumerate(subset):
-            lines.extend(
-                _render_family_gap_compact_pulse(
-                    family.palette,
-                    led_count=led_count,
-                    cycle_ms=cycle_ms,
-                    blank_leds=blank_leds,
-                    saturation_percent=saturation_percent,
-                    first_family=(idx == 0),
-                )
-            )
-        lines.append("repeat")
-        candidate = "\n".join(lines)
-        if (
-            len(candidate.encode("utf-8")) <= max_body_bytes
-            and len(lines) <= max_body_lines
-        ):
-            return candidate
-
-    return "\n".join(
-        [
-            *_render_family_gap_compact_pulse(
-                families[0].palette,
-                led_count=led_count,
-                cycle_ms=cycle_ms,
-                blank_leds=blank_leds,
-                saturation_percent=saturation_percent,
-                first_family=True,
-            ),
-            "repeat",
-        ]
-    )
+    fallback_stride = 2 if led_count == 2 else 7
+    fallback = build_candidate(families[:1], 1, fallback_stride)
+    assert fallback is not None
+    return fallback
 
 
 def working_model_program(
