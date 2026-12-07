@@ -3124,7 +3124,7 @@ class StatusBarController(NSObject):
             return
 
         self.reset_led_controllers_for_display_change()
-        self.set_settings_message(f"Model color speed saved ({normalized:g}s / lap).")
+        self.set_settings_message(f"Model color speed saved ({normalized:g}s / 8 LEDs).")
         self.refresh_settings_window()
         self.refresh_(None)
         self.update_active_model_preview(from_editor=False, force=True)
@@ -3682,7 +3682,7 @@ class StatusBarController(NSObject):
                     else ""
                 )
                 label = (
-                    f"{len(families)} {noun} · {parsed.cycle_seconds:g}s / lap "
+                    f"{len(families)} {noun} · {parsed.cycle_seconds:g}s / 8 LEDs "
                     f"· {parsed.band_leds}-LED band{gap_note}{sat_note}"
                 )
             preview.setProgram_(program)
@@ -5593,22 +5593,22 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         )
         edit_button.setRepresentedObject_(mode_value)
 
-    add_separator(agent_animations_tab, 24, 224, 612)
+    add_separator(agent_animations_tab, 24, 240, 612)
     model_colors_enabled = add_checkbox(
         agent_animations_tab,
         "Model-colored working",
         24,
-        192,
+        208,
         200,
         24,
         target,
         "toggleModelColors:",
     )
-    add_label(agent_animations_tab, "Color saturation", 240, 193, 104, 22)
+    add_label(agent_animations_tab, "Color saturation", 240, 209, 104, 22)
     model_colors_saturation_slider = add_saturation_slider(
         agent_animations_tab,
         348,
-        193,
+        209,
         104,
         target,
         "setModelColorSaturation:",
@@ -5618,7 +5618,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         agent_animations_tab,
         f"{target_settings.model_colors.saturation_percent}%",
         456,
-        193,
+        209,
         38,
         22,
     )
@@ -5626,18 +5626,18 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         agent_animations_tab,
         "Model Colors…",
         502,
-        190,
+        206,
         134,
         28,
         target,
         "showModelColorsEditor:",
     )
-    add_label(agent_animations_tab, "Band", 24, 155, 36, 22)
+    add_label(agent_animations_tab, "Band", 24, 171, 36, 22)
     model_colors_band_leds = add_editable_field(
         agent_animations_tab,
         "",
         64,
-        154,
+        170,
         36,
         24,
     )
@@ -5647,18 +5647,18 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     model_colors_band_stepper = add_band_stepper(
         agent_animations_tab,
         102,
-        154,
+        170,
         target,
         "stepModelColorBandLeds:",
         target_settings.model_colors.band_leds,
     )
-    add_label(agent_animations_tab, "LEDs (1–8)", 125, 155, 70, 22)
-    add_label(agent_animations_tab, "Blank gap", 206, 155, 66, 22)
+    add_label(agent_animations_tab, "LEDs (1–8)", 125, 171, 70, 22)
+    add_label(agent_animations_tab, "Blank gap", 202, 171, 66, 22)
     model_colors_blank_leds = add_editable_field(
         agent_animations_tab,
         "",
-        276,
-        154,
+        272,
+        170,
         38,
         24,
     )
@@ -5667,19 +5667,19 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     model_colors_blank_leds.cell().setSendsActionOnEndEditing_(True)
     model_colors_blank_stepper = add_blank_stepper(
         agent_animations_tab,
-        316,
-        154,
+        312,
+        170,
         target,
         "stepModelColorBlankLeds:",
         target_settings.model_colors.blank_leds,
     )
-    add_label(agent_animations_tab, "LEDs (0–24)", 339, 155, 76, 22)
-    add_label(agent_animations_tab, "Speed", 428, 155, 44, 22)
+    add_label(agent_animations_tab, "LEDs (0–24)", 335, 171, 76, 22)
+    add_label(agent_animations_tab, "Speed", 418, 171, 42, 22)
     model_colors_cycle = add_editable_field(
         agent_animations_tab,
         "",
-        476,
-        154,
+        464,
+        170,
         44,
         24,
     )
@@ -5688,20 +5688,20 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     model_colors_cycle.cell().setSendsActionOnEndEditing_(True)
     model_colors_cycle_stepper = add_cycle_stepper(
         agent_animations_tab,
-        522,
-        154,
+        510,
+        170,
         target,
         "stepModelColorCycle:",
         target_settings.model_colors.cycle_seconds,
     )
-    add_label(agent_animations_tab, "s / lap", 545, 155, 50, 22)
+    add_label(agent_animations_tab, "s / 8 LEDs", 533, 171, 103, 22)
     model_colors_band_help = add_wrapping_label(
         agent_animations_tab,
         MODEL_BAND_HELP_TEXT,
         24,
-        100,
+        98,
         612,
-        46,
+        64,
     )
     add_label(agent_animations_tab, "Preview on lights", 24, 65, 114, 22)
     model_colors_preview_primary = add_model_preview_popup(
@@ -6006,7 +6006,7 @@ def build_agent_animation_editor_window(target: StatusBarController) -> NSWindow
 def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     install_standard_edit_menu()
     width = 660
-    height = 608
+    height = 626
     style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
     window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
         ((0, 0), (width, height)),
@@ -6024,17 +6024,17 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         "Use model colors while working",
         20,
-        566,
+        584,
         230,
         24,
         target,
         "refreshModelColorsEditorPreview:",
     )
-    add_label(content, "Color saturation", 270, 567, 104, 22)
+    add_label(content, "Color saturation", 270, 585, 104, 22)
     target.model_colors_editor_saturation_slider = add_saturation_slider(
         content,
         378,
-        567,
+        585,
         190,
         target,
         "setModelColorsEditorSaturation:",
@@ -6044,17 +6044,17 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         f"{target_settings.model_colors.saturation_percent}%",
         576,
-        567,
+        585,
         50,
         22,
     )
-    add_label(content, "Speed", 20, 531, 44, 22)
+    add_label(content, "Speed", 20, 549, 42, 22)
     target.model_colors_editor_cycle_seconds = add_editable_field(
         content,
         "",
-        68,
-        530,
-        46,
+        64,
+        548,
+        44,
         24,
     )
     target.model_colors_editor_cycle_seconds.setDelegate_(target)
@@ -6062,20 +6062,20 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     target.model_colors_editor_cycle_seconds.setAction_("refreshModelColorsEditorPreview:")
     target.model_colors_editor_cycle_stepper = add_cycle_stepper(
         content,
-        116,
-        530,
+        110,
+        548,
         target,
         "stepModelColorsEditorCycle:",
         target_settings.model_colors.cycle_seconds,
     )
-    add_label(content, "s / lap (0.5–30)", 139, 531, 96, 22)
-    add_label(content, "Band", 246, 531, 36, 22)
+    add_label(content, "s / 8 LEDs (0.5–30)", 133, 549, 120, 22)
+    add_label(content, "Band", 256, 549, 34, 22)
     target.model_colors_editor_band_leds = add_editable_field(
         content,
         "",
-        286,
-        530,
-        36,
+        292,
+        548,
+        34,
         24,
     )
     target.model_colors_editor_band_leds.setDelegate_(target)
@@ -6083,20 +6083,20 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     target.model_colors_editor_band_leds.setAction_("refreshModelColorsEditorPreview:")
     target.model_colors_editor_band_stepper = add_band_stepper(
         content,
-        324,
-        530,
+        328,
+        548,
         target,
         "stepModelColorsEditorBandLeds:",
         target_settings.model_colors.band_leds,
     )
-    add_label(content, "LEDs (1–8)", 347, 531, 70, 22)
-    add_label(content, "Blank gap", 428, 531, 66, 22)
+    add_label(content, "LEDs (1–8)", 351, 549, 68, 22)
+    add_label(content, "Blank gap", 426, 549, 64, 22)
     target.model_colors_editor_blank_leds = add_editable_field(
         content,
         "",
-        498,
-        530,
-        38,
+        492,
+        548,
+        36,
         24,
     )
     target.model_colors_editor_blank_leds.setDelegate_(target)
@@ -6104,19 +6104,19 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     target.model_colors_editor_blank_leds.setAction_("refreshModelColorsEditorPreview:")
     target.model_colors_editor_blank_stepper = add_blank_stepper(
         content,
-        538,
         530,
+        548,
         target,
         "stepModelColorsEditorBlankLeds:",
         target_settings.model_colors.blank_leds,
     )
-    add_label(content, "LEDs (0–24)", 561, 531, 78, 22)
-    add_label(content, "Fallback colors", 20, 495, 110, 22)
+    add_label(content, "LEDs (0–24)", 553, 549, 86, 22)
+    add_label(content, "Fallback colors", 20, 513, 110, 22)
     target.model_colors_editor_fallback = add_editable_field(
         content,
         "",
         136,
-        494,
+        512,
         240,
         24,
     )
@@ -6129,7 +6129,7 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         20,
         440,
         620,
-        46,
+        64,
     )
     add_label(content, "Live Preview", 20, 404, 100, 24)
     target.model_colors_editor_preview = VirtualLedView.alloc().initWithFrame_(

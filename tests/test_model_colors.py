@@ -121,6 +121,22 @@ def _wasm_controller(led_count: int):
         pytest.skip(str(exc))
 
 
+def _optional_wasm_controller(led_count: int):
+    try:
+        from sidepulse.led_wasm import LedWasmUnavailableError, SdLedWasmController
+        return SdLedWasmController(led_count=led_count)
+    except (ImportError, LedWasmUnavailableError):  # pragma: no cover - non-macOS
+        return None
+
+
+def _notch_helpers():
+    try:
+        from sidepulse.virtual_device import LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
+    except Exception as exc:  # pragma: no cover - non-macOS
+        pytest.skip(str(exc))
+    return LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
+
+
 def _status(
     *,
     provider: str = "antigravity",
@@ -564,10 +580,7 @@ def test_band_length_rules_for_shorter_equal_longer_palettes_and_dot(band_leds):
 
 
 def test_notch_renderer_shows_visible_motion_for_all_builtin_families_and_fallback():
-    try:
-        from sidepulse.virtual_device import LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
-    except Exception as exc:  # pragma: no cover - non-macOS
-        pytest.skip(str(exc))
+    LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color = _notch_helpers()
 
     controller = _wasm_controller(8)
     settings = AgentMonitorSettings()
@@ -1667,6 +1680,7 @@ def test_ipc_model_preview_round_trip(tmp_path):
 
 
 def test_default_settings_byte_for_byte_identical_to_fo_main_16c4484():
+    """Verify gap=0, speed=2.0s, saturation=100% stays byte-for-byte identical to fo/main b54f8e2."""
     defaults = default_model_color_families()
     fallback = ModelColorSettings().fallback_family()
     three = ModelColorFamily("three", "Three", ("three",), ("#FF0000", "#00FF00", "#0000FF"))
@@ -1813,7 +1827,7 @@ def test_color_saturation_applies_globally_preserves_achromatics_and_brightness(
                         assert max(r, g, b) - min(r, g, b) <= 2
 
     # Notch tone-mapping preserves neutral grays at 0% saturation.
-    from sidepulse.virtual_device import LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
+    LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color = _notch_helpers()
 
     ctrl8 = _wasm_controller(8)
     fallback_gray_prog = working_model_program(
@@ -1830,8 +1844,83 @@ def test_color_saturation_applies_globally_preserves_achromatics_and_brightness(
         assert abs(mapped[0] - mapped[1]) < 1e-6 and abs(mapped[1] - mapped[2]) < 1e-6
 
 
+def _measure_lit_and_dark_runs(
+    controller,
+    program: str,
+    *,
+    max_ms: int,
+    step_ms: int = 20,
+    allow_fade_tail: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    """Step WASM controller monotonically and return completed lit and dark runs."""
+    controller.reset(0)
+    parsed = controller.parse(program, 0)
+    assert parsed.ok, (parsed, program)
+
+    lit_runs: list[dict] = []
+    dark_runs: list[dict] = []
+    cur_lit: dict | None = None
+    cur_dark: dict | None = None
+    seen_lit = False
+
+    for ms in range(0, max_ms + 1, step_ms):
+        frame = controller.step(ms)
+        lit = [idx for idx, rgb in enumerate(frame) if max(rgb) > 0]
+        if lit:
+            # Contiguous block only: never two separate bands or wraparound split.
+            if lit != list(range(lit[0], lit[-1] + 1)):
+                if not allow_fade_tail:
+                    raise AssertionError(f"Two bands/wrap at {ms}ms: {lit}\n{program}")
+                first_gap = next(
+                    idx for idx in range(lit[0], lit[-1] + 1) if idx not in lit
+                )
+                outgoing_tail = [idx for idx in lit if idx < first_gap]
+                incoming = [idx for idx in lit if idx > first_gap]
+                assert incoming == list(range(incoming[0], incoming[-1] + 1)), (
+                    f"Two bands/wrap at {ms}ms: {lit}\n{program}"
+                )
+                assert max(max(frame[idx]) for idx in outgoing_tail) <= 2, (
+                    f"Two bands/wrap at {ms}ms: {lit} frame={frame}\n{program}"
+                )
+            seen_lit = True
+            if cur_dark is not None:
+                dark_runs.append(cur_dark)
+                cur_dark = None
+            weights = [max(rgb) for rgb in frame]
+            total_w = sum(weights)
+            centroid = sum(idx * w for idx, w in enumerate(weights)) / total_w
+            if cur_lit is None:
+                cur_lit = {
+                    "start": ms,
+                    "end": ms,
+                    "centroids": [centroid],
+                    "min_led": lit[0],
+                    "max_led": lit[-1],
+                    "led0_first": ms if 0 in lit else None,
+                    "led7_first": ms if 7 in lit else None,
+                }
+            else:
+                cur_lit["end"] = ms
+                cur_lit["centroids"].append(centroid)
+                cur_lit["min_led"] = min(cur_lit["min_led"], lit[0])
+                cur_lit["max_led"] = max(cur_lit["max_led"], lit[-1])
+                if cur_lit["led0_first"] is None and 0 in lit:
+                    cur_lit["led0_first"] = ms
+                if cur_lit["led7_first"] is None and 7 in lit:
+                    cur_lit["led7_first"] = ms
+        elif seen_lit:
+            if cur_lit is not None:
+                lit_runs.append(cur_lit)
+                cur_lit = None
+            if cur_dark is None:
+                cur_dark = {"start": ms, "end": ms}
+            else:
+                cur_dark["end"] = ms
+    return lit_runs, dark_runs
+
+
 def test_blank_led_gap_exits_fully_with_no_overlap_on_pro_dot_and_notch():
-    from sidepulse.virtual_device import LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color
+    LED_CORE_BOOST, blended_led_color_at_x, tone_mapped_led_color = _notch_helpers()
 
     defaults = default_model_color_families()
     fallback = ModelColorSettings().fallback_family()
@@ -1854,40 +1943,26 @@ def test_blank_led_gap_exits_fully_with_no_overlap_on_pro_dot_and_notch():
                     blank_leds=blank_leds,
                 )
                 validate_led_text(prog)
-                ctrl8.reset(0)
-                assert ctrl8.parse(prog, 0).ok, (fam.family_id, band_leds, blank_leds, prog)
-
-                frames = [(ms, ctrl8.step(ms)) for ms in range(0, 4201, 10)]
-                lit_runs: list[int] = []
-                dark_runs: list[int] = []
-                cur_lit = 0
-                cur_dark = 0
-                for ms, fr in frames:
-                    lit = [idx for idx, rgb in enumerate(fr) if max(rgb) > 0]
-                    if lit:
-                        # Contiguous block only: never two bands on device and never half-in/half-out wraparound.
-                        assert lit == list(range(lit[0], lit[-1] + 1)), (
-                            f"Two bands/wrap at {ms}ms for {fam.family_id} N={band_leds} G={blank_leds}: {lit}\n{prog}"
-                        )
-                        cur_lit += 10
-                        if cur_dark > 0:
-                            dark_runs.append(cur_dark)
-                            cur_dark = 0
-                    else:
-                        cur_dark += 10
-                        if cur_lit > 0:
-                            lit_runs.append(cur_lit)
-                            cur_lit = 0
-
+                expected_period_ms = (8 + band_leds + blank_leds) * 250
+                lit_runs, dark_runs = _measure_lit_and_dark_runs(
+                    ctrl8,
+                    prog,
+                    max_ms=int(expected_period_ms * 1.8) + 400,
+                    step_ms=20,
+                )
                 assert lit_runs and dark_runs, (fam.family_id, band_leds, blank_leds, prog)
-                # When blank gap exceeds the 8-LED strip length, dark stretch lasts longer than strip width ratio.
-                if blank_leds >= 12:
-                    assert max(dark_runs) >= 600, (fam.family_id, band_leds, blank_leds, dark_runs)
+                max_dark = max(r["end"] - r["start"] + 20 for r in dark_runs)
+                assert abs(max_dark - blank_leds * 250) <= 100, (
+                    fam.family_id, band_leds, blank_leds, max_dark
+                )
 
                 # Notch tone-mapping sees full dark gap too for representative G=12 case.
                 if fam.family_id == "claude" and band_leds == 4 and blank_leds == 12:
+                    ctrl8.reset(0)
+                    assert ctrl8.parse(prog, 0).ok
                     all_black_seen = False
-                    for _ms, fr in frames:
+                    for ms in range(0, 7001, 20):
+                        fr = ctrl8.step(ms)
                         if all(rgb == (0, 0, 0) for rgb in fr):
                             rgba = [(0.0, 0.0, 0.0, 0.0)] * 8
                             notch = [
@@ -1916,24 +1991,45 @@ def test_blank_led_gap_exits_fully_with_no_overlap_on_pro_dot_and_notch():
                     blank_leds=blank_leds,
                 )
                 validate_led_text(prog2)
-                ctrl2.reset(0)
-                assert ctrl2.parse(prog2, 0).ok, (fam.family_id, band_leds, blank_leds, prog2)
-                frames = [(ms, ctrl2.step(ms)) for ms in range(0, 4201, 10)]
-                assert any(all(rgb == (0, 0, 0) for rgb in fr) for _, fr in frames)
-                assert any(any(max(rgb) > 0 for rgb in fr) for _, fr in frames)
-                if blank_leds >= 8:
-                    dark_streak = 0
-                    max_dark = 0
-                    for _, fr in frames:
-                        if all(rgb == (0, 0, 0) for rgb in fr):
-                            dark_streak += 10
-                            max_dark = max(max_dark, dark_streak)
-                        else:
-                            dark_streak = 0
-                    assert max_dark >= 1000
+                expected_period_ms = (2 + 4 + blank_leds) * 250
+                lit_runs, dark_runs = _measure_lit_and_dark_runs(
+                    ctrl2,
+                    prog2,
+                    max_ms=int(expected_period_ms * 1.8) + 400,
+                    step_ms=20,
+                )
+                assert lit_runs and dark_runs, (fam.family_id, band_leds, blank_leds, prog2)
+                max_dark = max(r["end"] - r["start"] + 20 for r in dark_runs)
+                assert abs(max_dark - blank_leds * 250) <= 100, (
+                    fam.family_id, band_leds, blank_leds, max_dark
+                )
 
 
-def test_speed_lap_timing_clamps_and_no_duplicate_setting():
+def test_gap_exit_test_skips_when_objc_or_javascriptcore_unavailable(monkeypatch):
+    # 1. Missing objc / virtual_device skips cleanly instead of raising ModuleNotFoundError.
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "sidepulse.virtual_device", None)
+        with pytest.raises(pytest.skip.Exception):
+            test_blank_led_gap_exits_fully_with_no_overlap_on_pro_dot_and_notch()
+
+    # 2. Unavailable JavaScriptCore skips cleanly instead of failing.
+    from sidepulse import led_wasm
+
+    fake_vd = SimpleNamespace(
+        LED_CORE_BOOST=1.0,
+        blended_led_color_at_x=lambda *_a, **_kw: (0.0, 0.0, 0.0, 0.0),
+        tone_mapped_led_color=lambda *_a, **_kw: (0.0, 0.0, 0.0, 0.0),
+    )
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "sidepulse.virtual_device", fake_vd)
+        def raise_unavailable(self, led_count=8, wasm_bytes=None):
+            raise led_wasm.LedWasmUnavailableError("JavaScriptCore is unavailable.")
+        m.setattr(led_wasm.SdLedWasmController, "__init__", raise_unavailable)
+        with pytest.raises(pytest.skip.Exception):
+            test_blank_led_gap_exits_fully_with_no_overlap_on_pro_dot_and_notch()
+
+
+def test_speed_is_independent_of_gap_and_no_duplicate_setting():
     settings = ModelColorSettings()
     assert settings.cycle_seconds == DEFAULT_MODEL_CYCLE_SECONDS == 2.0
     as_dict = settings.to_dict()
@@ -1948,28 +2044,88 @@ def test_speed_lap_timing_clamps_and_no_duplicate_setting():
         assert normalize_model_cycle_seconds(invalid) == 2.0
 
     claude = settings.resolve_family("claude-opus-4-6")
+
+    # Gap 0 continuous ring: period matches cycle_seconds on Pro.
     ctrl8 = _wasm_controller(8)
     for cyc in (1.0, 2.0, 4.0):
-        for gap in (0, 8):
+        prog0 = working_model_program(
+            (claude,), led_count=8, cycle_seconds=cyc, band_leds=4, blank_leds=0
+        )
+        ctrl8.reset(0)
+        assert ctrl8.parse(prog0, 0).ok
+        rises: list[int] = []
+        prev_lit = max(ctrl8.step(0)[0]) > 0
+        for ms in range(10, int(cyc * 2500), 10):
+            lit0 = max(ctrl8.step(ms)[0]) > 0
+            if lit0 and not prev_lit:
+                rises.append(ms)
+            prev_lit = lit0
+        assert len(rises) >= 2, (cyc, rises)
+        assert abs((rises[1] - rises[0]) - round(cyc * 1000)) <= 60
+
+    # Gap >= 1 on Pro: visible crossing duration and LED-to-LED travel speed stay invariant
+    # across gaps (including gaps longer than 8 LEDs), while dark stretch scales with gap.
+    for cyc in (1.0, 2.0, 4.0):
+        per_led_ms = cyc * 1000.0 / 8.0
+        expected_lit_ms = round(12 * per_led_ms)
+        expected_head_travel_ms = round(7 * per_led_ms)
+        lit_durations: list[int] = []
+        for gap in (1, 4, 8, 12, 24):
             prog = working_model_program(
-                (claude,),
-                led_count=8,
-                cycle_seconds=cyc,
-                band_leds=4,
-                blank_leds=gap,
+                (claude,), led_count=8, cycle_seconds=cyc, band_leds=4, blank_leds=gap
             )
-            ctrl8.reset(0)
-            assert ctrl8.parse(prog, 0).ok
-            rises: list[int] = []
-            prev_lit = True if max(ctrl8.step(0)[0]) > 0 else False
-            for ms in range(10, int(cyc * 4200), 10):
-                lit0 = max(ctrl8.step(ms)[0]) > 0
-                if lit0 and not prev_lit:
-                    rises.append(ms)
-                prev_lit = lit0
-            assert len(rises) >= 2, (cyc, gap, rises)
-            period = rises[1] - rises[0]
-            assert abs(period - round(cyc * 1000)) <= 60, (cyc, gap, rises, period)
+            validate_led_text(prog)
+            assert "pulse" not in prog
+            total_ms = round((12 + gap) * per_led_ms)
+            lit_runs, dark_runs = _measure_lit_and_dark_runs(
+                ctrl8,
+                prog,
+                max_ms=round(total_ms * 1.8) + 400,
+                step_ms=20,
+            )
+            assert lit_runs and dark_runs, (cyc, gap, prog)
+            lit_dur = lit_runs[0]["end"] - lit_runs[0]["start"] + 20
+            dark_dur = dark_runs[0]["end"] - dark_runs[0]["start"] + 20
+            head_travel = lit_runs[0]["led7_first"] - lit_runs[0]["led0_first"]
+            assert abs(lit_dur - expected_lit_ms) <= 100, (cyc, gap, lit_dur, expected_lit_ms)
+            assert abs(head_travel - expected_head_travel_ms) <= 100, (
+                cyc, gap, head_travel, expected_head_travel_ms
+            )
+            assert abs(dark_dur - round(gap * per_led_ms)) <= 100, (
+                cyc, gap, dark_dur, round(gap * per_led_ms)
+            )
+            lit_durations.append(lit_dur)
+        assert max(lit_durations) - min(lit_durations) <= 60, (cyc, lit_durations)
+
+    # Gap >= 1 on Dot (2 LEDs): visible crossing duration stays constant across gaps 1..24,
+    # while dark stretch scales linearly at the same per-LED rate.
+    ctrl2 = _wasm_controller(2)
+    for cyc in (1.0, 2.0, 4.0):
+        per_led_ms = cyc * 1000.0 / 8.0
+        expected_lit_ms = round(4 * per_led_ms)
+        lit_durations = []
+        for gap in (1, 2, 4, 8, 24):
+            prog2 = working_model_program(
+                (claude,), led_count=2, cycle_seconds=cyc, band_leds=4, blank_leds=gap
+            )
+            validate_led_text(prog2)
+            assert "pulse" not in prog2
+            total_ms = round((4 + gap) * per_led_ms)
+            lit_runs, dark_runs = _measure_lit_and_dark_runs(
+                ctrl2,
+                prog2,
+                max_ms=round(total_ms * 1.8) + 400,
+                step_ms=20,
+            )
+            assert lit_runs and dark_runs, (cyc, gap, prog2)
+            lit_dur = lit_runs[0]["end"] - lit_runs[0]["start"] + 20
+            dark_dur = dark_runs[0]["end"] - dark_runs[0]["start"] + 20
+            assert abs(lit_dur - expected_lit_ms) <= 100, (cyc, gap, lit_dur, expected_lit_ms)
+            assert abs(dark_dur - round(gap * per_led_ms)) <= 100, (
+                cyc, gap, dark_dur, round(gap * per_led_ms)
+            )
+            lit_durations.append(lit_dur)
+        assert max(lit_durations) - min(lit_durations) <= 60, (cyc, lit_durations)
 
 
 @pytest.mark.parametrize("led_count", [8, 2])
@@ -1993,6 +2149,7 @@ def test_multi_model_with_saturation_blank_gap_and_speed_turns_without_mixing(le
         led_count=led_count,
     )
     validate_led_text(prog)
+    assert "pulse" not in prog
     # Desaturated colors appear, raw full-saturation colors do not.
     assert adjust_hex_saturation("#D97757", 50) in prog
     assert adjust_hex_saturation("#3186FF", 50) in prog
@@ -2013,39 +2170,179 @@ def test_multi_model_with_saturation_blank_gap_and_speed_turns_without_mixing(le
     ctrl = _wasm_controller(led_count)
     ctrl.reset(0)
     assert ctrl.parse(prog, 0).ok
-    frames = {ms: ctrl.step(ms) for ms in range(0, 6001, 20)}
+    max_ms = 15200 if led_count == 8 else 10000
+    frames = {ms: ctrl.step(ms) for ms in range(0, max_ms + 1, 20)}
 
     # Every frame is contiguous (never two bands) and never mixes Claude & Gemini colors.
     for ms, fr in frames.items():
         lit = [idx for idx, rgb in enumerate(fr) if max(rgb) > 0]
         assert not lit or lit == list(range(lit[0], lit[-1] + 1)), f"Non-contiguous at {ms}ms: {lit}"
 
-    # Full dark gap sits between Turn 1 (0..2000ms) and Turn 2 (2000..4000ms), and Turn 2 -> Turn 3 (4000ms).
-    assert all(rgb == (0, 0, 0) for rgb in frames[1900])
-    assert all(rgb == (0, 0, 0) for rgb in frames[3900])
-
-    # Turn 1 hits Claude colors (never Gemini blue/green); Turn 2 hits Gemini blue/green/yellow (never Claude terracotta).
     def hit_in_window(target: tuple[int, int, int], start_ms: int, end_ms: int) -> bool:
         return any(
             _rgb_l1(rgb, target) <= 12
-            for ms in range(start_ms, end_ms, 20)
+            for ms in range(start_ms, end_ms + 1, 20)
             for rgb in frames[ms]
         )
 
-    assert hit_in_window(claude_refs["claude"], 0, 1800)
-    assert not hit_in_window(gemini_refs["g_blue"], 0, 1900)
-    assert not hit_in_window(gemini_refs["g_green"], 0, 1900)
+    if led_count == 8:
+        t1, dark1, t2, dark2, t3 = (0, 3000), 4500, (6040, 9000), 10500, (12040, 15000)
+    else:
+        t1, dark1, t2, dark2, t3 = (0, 1000), 2500, (4040, 5500), 7000, (8540, 9500)
 
-    assert hit_in_window(gemini_refs["g_blue"], 2000, 3800)
-    assert hit_in_window(gemini_refs["g_green"], 2000, 3800)
-    assert not hit_in_window(claude_refs["claude"], 2000, 3900)
+    # Full 3s dark gap sits between Turn 1 -> Turn 2 and Turn 2 -> Turn 3.
+    assert all(rgb == (0, 0, 0) for rgb in frames[dark1])
+    assert all(rgb == (0, 0, 0) for rgb in frames[dark2])
 
-    assert hit_in_window(claude_refs["claude"], 4000, 5800)
-    assert not hit_in_window(gemini_refs["g_blue"], 4000, 5900)
+    # Turn 1 hits Claude colors; Turn 2 hits Gemini blue/green; Turn 3 returns to Claude.
+    assert hit_in_window(claude_refs["claude"], *t1)
+    assert not hit_in_window(gemini_refs["g_blue"], *t1)
+    assert not hit_in_window(gemini_refs["g_green"], *t1)
+
+    assert hit_in_window(gemini_refs["g_blue"], *t2)
+    assert hit_in_window(gemini_refs["g_green"], *t2)
+    assert not hit_in_window(claude_refs["claude"], *t2)
+
+    assert hit_in_window(claude_refs["claude"], *t3)
+    assert not hit_in_window(gemini_refs["g_blue"], *t3)
+
+
+def test_multi_model_with_gap_travels_not_pulses_across_typical_and_narrow_bands():
+    builtins = default_model_color_families()
+    all_five = (*builtins, ModelColorSettings().fallback_family())
+    ten = tuple(
+        ModelColorFamily(
+            family_id=f"model-{idx}",
+            name=f"Model {idx}",
+            matches=(f"model-{idx}",),
+            palette=(f"#{(idx * 29) % 256:02X}80FF", "#FFFFFF"),
+        )
+        for idx in range(10)
+    )
+
+    # 1. All typical cases (2, 3, 4 built-ins at default band=4 across ALL gaps 1..24 on Pro & Dot)
+    # stay within 512B/20L, keep every family, and travel without pulsing in place.
+    for led_count in (8, 2):
+        for n_fams in (2, 3, 4):
+            subset = builtins[:n_fams]
+            for blank_leds in range(1, 25):
+                for brightness in (255, 128):
+                    prog = working_model_program(
+                        subset,
+                        led_count=led_count,
+                        cycle_seconds=2.0,
+                        band_leds=4,
+                        blank_leds=blank_leds,
+                        brightness=brightness,
+                    )
+                    assert len(prog.encode("utf-8")) <= MAX_LED_BYTES
+                    assert len(prog.splitlines()) <= MAX_LED_LINES
+                    validate_led_text(prog)
+                    assert "pulse" not in prog
+                    for fam in subset:
+                        assert fam.palette[0] in prog
+
+    # 2. Narrow bands that fell back to pulse in Stage 6 (2@1, 3@1..2, 4@1..2) now travel cleanly.
+    for led_count in (8, 2):
+        for n_fams, bands in ((2, (1,)), (3, (1, 2)), (4, (1, 2))):
+            subset = builtins[:n_fams]
+            for band_leds in bands:
+                for blank_leds in (1, 4, 12, 24):
+                    prog = working_model_program(
+                        subset,
+                        led_count=led_count,
+                        cycle_seconds=2.0,
+                        band_leds=band_leds,
+                        blank_leds=blank_leds,
+                        brightness=128,
+                    )
+                    assert len(prog.encode("utf-8")) <= MAX_LED_BYTES
+                    assert len(prog.splitlines()) <= MAX_LED_LINES
+                    validate_led_text(prog)
+                    assert "pulse" not in prog
+                    for fam in subset:
+                        assert fam.palette[0] in prog
+
+    # 3. WASM trajectory proof: every turn travels monotonically left-to-right across the device
+    # and fully exits before the next family's turn enters.
+    controllers = {
+        8: _optional_wasm_controller(8),
+        2: _optional_wasm_controller(2),
+    }
+    if controllers[8] is not None and controllers[2] is not None:
+        wasm_cases = [
+            (led_count, n_fams, 4, gap)
+            for led_count in (8, 2)
+            for n_fams in (2, 3, 4)
+            for gap in (1, 4, 12, 24)
+        ] + [
+            (8, 2, 1, 4),
+            (8, 3, 1, 4),
+            (8, 3, 2, 4),
+            (8, 4, 1, 4),
+            (8, 4, 2, 4),
+        ]
+        for led_count, n_fams, band_leds, blank_leds in wasm_cases:
+            ctrl = controllers[led_count]
+            subset = builtins[:n_fams]
+            prog = working_model_program(
+                subset,
+                led_count=led_count,
+                cycle_seconds=2.0,
+                band_leds=band_leds,
+                blank_leds=blank_leds,
+            )
+            max_ms = n_fams * ((led_count + band_leds + blank_leds) * 250) + 1500
+            lit_runs, dark_runs = _measure_lit_and_dark_runs(
+                ctrl, prog, max_ms=max_ms, step_ms=20, allow_fade_tail=True
+            )
+            assert len(lit_runs) >= n_fams, (led_count, n_fams, band_leds, blank_leds, lit_runs)
+            assert len(dark_runs) >= n_fams, (led_count, n_fams, band_leds, blank_leds, dark_runs)
+            for run in lit_runs[:n_fams]:
+                assert run["min_led"] == 0 and run["max_led"] == led_count - 1, (
+                    led_count, n_fams, band_leds, blank_leds, run
+                )
+                assert run["centroids"][0] < run["centroids"][-1], (
+                    led_count, n_fams, band_leds, blank_leds, run
+                )
+                min_shift = 3.0 if led_count == 8 else 0.4
+                assert run["centroids"][-1] - run["centroids"][0] >= min_shift, (
+                    led_count, n_fams, band_leds, blank_leds, run
+                )
+            for dr in dark_runs[:n_fams]:
+                dark_dur = dr["end"] - dr["start"] + 20
+                assert abs(dark_dur - blank_leds * 250) <= 100, (
+                    led_count, n_fams, band_leds, blank_leds, dark_dur
+                )
+
+    # 4. Extreme budgets (5 families and 10 families, including 30s + gap 24 + brightness 128):
+    # every kept family travels (zero pulse fallback), stays <=512B/20L, and keeps a config-order prefix.
+    for group in (all_five, ten):
+        for led_count in (8, 2):
+            for cyc, gap in ((2.0, 4), (30.0, 24)):
+                prog = working_model_program(
+                    group,
+                    led_count=led_count,
+                    cycle_seconds=cyc,
+                    band_leds=4,
+                    blank_leds=gap,
+                    brightness=128,
+                )
+                assert len(prog.encode("utf-8")) <= MAX_LED_BYTES
+                assert len(prog.splitlines()) <= MAX_LED_LINES
+                validate_led_text(prog)
+                assert "pulse" not in prog
+                assert group[0].palette[0] in prog
+                if controllers[led_count] is not None:
+                    controllers[led_count].reset(0)
+                    assert controllers[led_count].parse(prog, 0).ok, prog
 
 
 def test_stage6_worst_case_hardware_limits_and_single_family_fidelity():
-    controllers = {8: _wasm_controller(8), 2: _wasm_controller(2)}
+    controllers = {
+        8: _optional_wasm_controller(8),
+        2: _optional_wasm_controller(2),
+    }
     ten = tuple(
         ModelColorFamily(
             family_id=f"model-{idx}",
@@ -2083,10 +2380,11 @@ def test_stage6_worst_case_hardware_limits_and_single_family_fidelity():
                             assert len(prog.splitlines()) <= MAX_LED_LINES
                             assert "pulse" not in prog
                             validate_led_text(prog)
-                            ctrl.reset(0)
-                            assert ctrl.parse(prog, 0).ok
+                            if ctrl is not None:
+                                ctrl.reset(0)
+                                assert ctrl.parse(prog, 0).ok
 
-    # Multi-family worst cases (1..10 families, clamp extremes, dimmed brightness).
+    # Multi-family worst cases (1..10 families, clamp extremes, dimmed brightness): always travel.
     for led_count in (8, 2):
         ctrl = controllers[led_count]
         for family_count in (1, 2, 3, 4, 5, 10):
@@ -2106,9 +2404,11 @@ def test_stage6_worst_case_hardware_limits_and_single_family_fidelity():
                                 )
                                 assert len(prog.encode("utf-8")) <= MAX_LED_BYTES
                                 assert len(prog.splitlines()) <= MAX_LED_LINES
+                                assert "pulse" not in prog
                                 validate_led_text(prog)
-                                ctrl.reset(0)
-                                assert ctrl.parse(prog, 0).ok
+                                if ctrl is not None:
+                                    ctrl.reset(0)
+                                    assert ctrl.parse(prog, 0).ok
                                 # First family in config order is always kept; trailing families drop last.
                                 expected_first = adjust_hex_saturation(ten[0].palette[0], saturation)
                                 assert expected_first in prog

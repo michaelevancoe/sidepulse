@@ -2425,6 +2425,29 @@ class ModelColorsUITests(StatusBarTestCase):
                         self.fail(f"Overlapping subviews in {container}: {view} ({f}) vs {other_view} ({of})")
                 frames.append((view, f))
 
+        def assert_text_fits(container, target_texts):
+            for view in walk_views(container):
+                if not isinstance(view, NSTextField) or view.isEditable():
+                    continue
+                text = str(view.stringValue())
+                if text in target_texts:
+                    frame = view.frame()
+                    cell = view.cell()
+                    if view is help_anim or view is help_editor:
+                        needed = cell.cellSizeForBounds_(((0, 0), (frame.size.width, 10000))).height
+                        self.assertLessEqual(
+                            needed,
+                            frame.size.height + 1.0,
+                            f"Help text clipped: needed={needed}, height={frame.size.height}",
+                        )
+                    else:
+                        needed_w = cell.cellSize().width
+                        self.assertLessEqual(
+                            needed_w,
+                            frame.size.width + 1.0,
+                            f"Label {text!r} clipped: needed_w={needed_w}, width={frame.size.width}",
+                        )
+
         tabs = self.target.settings_fields["tabs"]
         tabs.selectTabViewItemWithIdentifier_("animations")
         animations_view = tabs.selectedTabViewItem().view()
@@ -2436,7 +2459,12 @@ class ModelColorsUITests(StatusBarTestCase):
         editor_content = self.target.model_colors_editor_window.contentView()
         assert_no_sibling_overlap(editor_content)
 
-        # Render in both Light (Aqua) and Dark (DarkAqua) appearances headlessly.
+        help_anim = self.target.settings_fields["model_colors_band_help"]
+        help_editor = self.target.model_colors_editor_band_help
+        anim_help_text = str(help_anim.stringValue())
+        editor_help_text = str(help_editor.stringValue())
+
+        # Render in both Light (Aqua) and Dark (DarkAqua) appearances headlessly and verify text fits.
         for appearance_name in (sb.NSAppearanceNameAqua, sb.NSAppearanceNameDarkAqua):
             appearance = NSAppearance.appearanceNamed_(appearance_name)
             self.assertIsNotNone(appearance)
@@ -2451,6 +2479,8 @@ class ModelColorsUITests(StatusBarTestCase):
                 view.cacheDisplayInRect_toBitmapImageRep_(bounds, rep)
                 self.assertGreater(rep.pixelsWide(), 0)
                 self.assertGreater(rep.pixelsHigh(), 0)
+            assert_text_fits(animations_view, {"s / 8 LEDs", anim_help_text})
+            assert_text_fits(editor_content, {"s / 8 LEDs (0.5–30)", editor_help_text})
 
     def test_stage6_controls_labels_defaults_ranges_persistence_and_drag_behavior(self):
         tabs = self.target.settings_fields["tabs"]
@@ -2462,8 +2492,9 @@ class ModelColorsUITests(StatusBarTestCase):
             for view in walk_views(animations_view)
             if isinstance(view, NSTextField) and not view.isEditable()
         }
-        for expected_label in ("Color saturation", "Blank gap", "Speed", "s / lap"):
+        for expected_label in ("Color saturation", "Blank gap", "Speed", "s / 8 LEDs"):
             self.assertIn(expected_label, label_texts)
+        self.assertNotIn("s / lap", label_texts)
 
         sat_slider = self.target.settings_fields["model_colors_saturation_slider"]
         sat_value = self.target.settings_fields["model_colors_saturation_value"]
@@ -2489,7 +2520,16 @@ class ModelColorsUITests(StatusBarTestCase):
         self.assertEqual(cycle_stepper.increment(), 0.5)
         self.assertEqual(str(cycle_field.stringValue()), "2")
         self.assertEqual(float(cycle_stepper.doubleValue()), 2.0)
-        self.assertIn("512-byte / 20-line", str(help_label.stringValue()))
+        help_text = str(help_label.stringValue())
+        for snippet in (
+            "Band LEDs",
+            "512-byte / 20-line",
+            "Speed sets how fast the band travels",
+            "adds dark time after the band leaves",
+            "Gap 0 is the continuous wraparound ring",
+            "fully leave",
+        ):
+            self.assertIn(snippet, help_text)
 
         # Continuous drag updates readout without calling save_settings until mouse release.
         with patch.object(sb, "_is_continuous_slider_drag", return_value=True):
@@ -2542,6 +2582,24 @@ class ModelColorsUITests(StatusBarTestCase):
         self.assertEqual(str(self.target.model_colors_editor_saturation_value.stringValue()), "45%")
         self.assertEqual(str(self.target.model_colors_editor_blank_leds.stringValue()), "24")
         self.assertEqual(str(self.target.model_colors_editor_cycle_seconds.stringValue()), "2.5")
+
+        editor_label_texts = {
+            str(view.stringValue())
+            for view in walk_views(self.target.model_colors_editor_window.contentView())
+            if isinstance(view, NSTextField) and not view.isEditable()
+        }
+        self.assertIn("s / 8 LEDs (0.5–30)", editor_label_texts)
+        self.assertFalse(any("s / lap" in text for text in editor_label_texts))
+        editor_help_text = str(self.target.model_colors_editor_band_help.stringValue())
+        for snippet in (
+            "Band LEDs",
+            "512-byte / 20-line",
+            "Speed sets how fast the band travels",
+            "adds dark time after the band leaves",
+            "Gap 0 is the continuous wraparound ring",
+            "fully leave",
+        ):
+            self.assertIn(snippet, editor_help_text)
 
         self.target.reset_model_colors_editor_defaults()
         self.assertEqual(int(round(self.target.model_colors_editor_saturation_slider.doubleValue())), 100)
