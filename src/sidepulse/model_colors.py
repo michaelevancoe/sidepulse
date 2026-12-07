@@ -30,11 +30,11 @@ MAX_MODEL_SATURATION_PERCENT = 100
 DEFAULT_MODEL_PREVIEW_SECONDS = 10.0
 MAX_MODEL_PREVIEW_SECONDS = 60.0
 MODEL_BAND_HELP_TEXT = (
-    "Band LEDs stay lit. Speed sets how fast the band travels (s per 8 LEDs); "
-    "Blank gap adds dark time after the band leaves without changing travel speed. "
-    "Gap 0 is the continuous wraparound ring (next band enters before the current one "
-    "fully leaves); 1+ makes each band fully leave first. Multiple models stay traveling "
-    "via coarser steps, shorter bands, or dropping trailing families (512-byte / 20-line limit)."
+    "Band LEDs stay lit. Speed sets travel rate (s per 8 LEDs); "
+    "Blank gap puts N dark LEDs between bands, traveling smoothly with the band "
+    "(all LEDs go dark only when the gap fills the strip). "
+    "Gap 0 stays the continuous wraparound ring. Multiple models or long gaps may use "
+    "shorter bands, coarser steps, or drop trailing families to fit the 512-byte / 20-line limit."
 )
 DEFAULT_FALLBACK_PALETTE = ("#00E5FF",)
 FALLBACK_MODEL_FAMILY_ID = "fallback"
@@ -965,7 +965,18 @@ def _format_led_ms(ms: int) -> str:
     return f"{clamped}ms"
 
 
-def _sweep_band_for_device(
+def _split_off_lines(ms: int) -> list[str]:
+    """Split a dark pause into valid <=65535 ms `off` lines."""
+    lines: list[str] = []
+    remaining = max(17, int(ms))
+    while remaining > 0:
+        chunk = min(65000, remaining) if remaining > 65535 else remaining
+        lines.append(f"off {_format_led_ms(chunk)}")
+        remaining -= chunk
+    return lines
+
+
+def _gap_band_for_device(
     palette: Sequence[str],
     *,
     band_leds: int,
@@ -984,104 +995,102 @@ def _sweep_band_for_device(
             limit = min(len(colors), max(2, band_leds), 4)
             band = list(colors[:limit])
     else:
-        band = _band_colors(colors, band_leds=band_leds, max_leds=8)
+        band = _band_colors(colors, band_leds=band_leds, max_leds=MAX_MODEL_BAND_LEDS)
     return [adjust_hex_saturation(color, saturation_percent) for color in band]
 
 
-def _gap_sweep_positions(
-    band_len: int,
+def _build_traveling_ribbon(
+    bands: Sequence[Sequence[str]],
+    blank_leds: int,
+    *,
     led_count: int,
-    stride: int,
-) -> tuple[list[int], bool]:
-    """Return monotonically increasing head positions from left entry through full exit.
+) -> tuple[list[str], list[int]]:
+    """Build a repeating color ribbon + family-id map separated by ``blank_leds`` dark LEDs.
 
-    Returns ``(positions, needs_none_easing)`` where the final position is always
-    ``led_count + band_len - 1`` (all LEDs off). At least two lit positions are
-    produced so every band visibly travels left-to-right rather than pulsing in place.
+    Moving left-to-right displays ``ribbon[(led - step) % len(ribbon)]``.
+    When ``blank_leds >= led_count`` (so an all-dark frame exists), trailing families are
+    placed in reverse order after ``bands[0]`` so entering LED 0 from dark yields config
+    order ``F0 -> F1 -> ... -> F_{K-1}``. When ``blank_leds < led_count``, any prefix of
+    families whose start lands inside the initial ``[0, led_count - 1]`` window appears
+    left-to-right first, with remaining families ordered to enter LED 0 in config order.
     """
-    exit_head = led_count + band_len - 1
-    step = max(1, int(stride))
-    if led_count == 2:
-        if step == 1:
-            return list(range(0, exit_head + 1)), False
-        if band_len >= 3:
-            positions = list(range(0, exit_head, step))
-            if positions[-1] != exit_head - 1:
-                if exit_head - 1 - positions[-1] < step and len(positions) > 1:
-                    positions[-1] = exit_head - 1
-                else:
-                    positions.append(exit_head - 1)
-            positions.append(exit_head)
-            return positions, False
-        if band_len == 2:
-            return [0, 2, 3], False
-        return [0, 1, 2], False
+    if len(bands) == 1:
+        band = list(bands[0])
+        return (
+            band + ["#000000"] * blank_leds,
+            [0] * len(band) + [-1] * blank_leds,
+        )
 
-    if step <= band_len:
-        positions = list(range(step - 1, exit_head, step))
-        if not positions or positions[-1] < exit_head:
-            positions.append(exit_head)
-        if len(positions) < 3:
-            return [], False
-        return positions, False
+    if blank_leds >= led_count:
+        ribbon: list[str] = list(bands[0])
+        ids: list[int] = [0] * len(bands[0])
+        for fam_idx in range(len(bands) - 1, 0, -1):
+            band = bands[fam_idx]
+            ribbon.extend(["#000000"] * blank_leds)
+            ids.extend([-1] * blank_leds)
+            ribbon.extend(band)
+            ids.extend([fam_idx] * len(band))
+        ribbon.extend(["#000000"] * blank_leds)
+        ids.extend([-1] * blank_leds)
+        return ribbon, ids
 
-    first_head = band_len - 1
-    last_lit_head = led_count - 1
-    span = last_lit_head - first_head
-    if span <= 0:
-        return [], False
-    num_intervals = max(1, (span + step - 1) // step)
-    raw = [first_head + round(span * i / num_intervals) for i in range(num_intervals + 1)]
-    dedup: list[int] = []
-    for head in raw:
-        if not dedup or head > dedup[-1]:
-            dedup.append(head)
-    if len(dedup) < 2:
-        return [], False
-    dedup.append(exit_head)
-    needs_none = any(
-        dedup[idx] - dedup[idx - 1] > band_len
-        for idx in range(1, len(dedup) - 1)
-    )
-    return dedup, needs_none
+    ribbon = []
+    ids = []
+    offset = 0
+    split_idx = len(bands)
+    for fam_idx, band in enumerate(bands):
+        if offset >= led_count:
+            split_idx = fam_idx
+            break
+        ribbon.extend(band)
+        ids.extend([fam_idx] * len(band))
+        ribbon.extend(["#000000"] * blank_leds)
+        ids.extend([-1] * blank_leds)
+        offset += len(band) + blank_leds
+    for fam_idx in range(len(bands) - 1, split_idx - 1, -1):
+        band = bands[fam_idx]
+        ribbon.extend(band)
+        ids.extend([fam_idx] * len(band))
+        ribbon.extend(["#000000"] * blank_leds)
+        ids.extend([-1] * blank_leds)
+    return ribbon, ids
 
 
-def _gap_frames_from_positions(
-    band: Sequence[str],
-    led_count: int,
-    positions: Sequence[int],
-) -> list[list[str]]:
-    band_len = len(band)
-    frames: list[list[str]] = []
-    for head in positions:
-        frame = ["#000000"] * led_count
-        start = head - band_len + 1
-        for offset, color in enumerate(band):
-            pos = start + offset
-            if 0 <= pos < led_count:
-                frame[pos] = color
-        frames.append(frame)
-    return frames
+def _encode_positional_frame(frame: Sequence[str]) -> str:
+    """Return the shortest positional frame initializer (without timing) for ``frame``."""
+    if all(color == "#000000" for color in frame):
+        return "off"
+    if len(set(frame)) == 1:
+        return frame[0]
+    last_lit = max(idx for idx, color in enumerate(frame) if color != "#000000")
+    tokens = list(frame[: last_lit + 1])
+    if len(tokens) == 1:
+        tokens.append("#000000")
+    return " ".join(tokens)
 
 
-def _encode_gap_frame(
+def _encode_linear_step(
     prev: Sequence[str],
     curr: Sequence[str],
-    dur_str: str,
+    dur_ms: int,
     *,
-    easing: str = "",
-    delay_str: str = "",
+    delay_ms: int = 0,
 ) -> str:
-    timing = " ".join(part for part in (dur_str, easing, delay_str) if part)
+    """Encode a single step transition with explicit ``linear`` easing (or hold if unchanged)."""
+    dur_str = _format_led_ms(dur_ms)
+    delay_str = _format_led_ms(delay_ms) if delay_ms > 0 else ""
+    hold_timing = " ".join(part for part in (dur_str, delay_str) if part)
+    timing = " ".join(part for part in (dur_str, "linear", delay_str) if part)
+
     if all(color == "#000000" for color in curr):
+        if all(color == "#000000" for color in prev):
+            return f"off {hold_timing}"
         return f"off {timing}"
 
     candidates: list[str] = []
-    last_lit = max(idx for idx, color in enumerate(curr) if color != "#000000")
-    pos_tokens = list(curr[: last_lit + 1])
-    if len(pos_tokens) == 1:
-        pos_tokens = [pos_tokens[0], "#000000"]
-    candidates.append(" ".join(pos_tokens) + f" {timing}")
+    if len(set(curr)) == 1:
+        candidates.append(f"{curr[0]} {timing}")
+    candidates.append(f"{_encode_positional_frame(curr)} {timing}")
 
     diffs = [
         f"{idx}:{color}"
@@ -1091,36 +1100,485 @@ def _encode_gap_frame(
     if diffs:
         candidates.append(" ".join(diffs) + f" {timing}")
     else:
-        candidates.append(f"0:{curr[0]} {timing}")
+        candidates.append(f"0:{curr[0]} {hold_timing}")
 
     lit_tokens = [f"{idx}:{color}" for idx, color in enumerate(curr) if color != "#000000"]
     candidates.append(f"off {timing};" + " ".join(lit_tokens) + f" {timing}")
-
-    lit_colors = [color for color in curr if color != "#000000"]
-    if len(lit_colors) >= 5 and len(set(lit_colors)) == 1:
-        fill = lit_colors[0]
-        off_tokens = [
-            f"{idx}:#000000"
-            for idx, color in enumerate(curr)
-            if color == "#000000"
-        ]
-        if off_tokens:
-            candidates.append(f"{fill} {timing};" + " ".join(off_tokens) + f" {timing}")
-        else:
-            candidates.append(f"{fill} {timing}")
-
     return min(candidates, key=len)
 
 
-def _split_off_lines(ms: int) -> list[str]:
-    """Split a dark pause into valid <=65535 ms `off` lines."""
-    lines: list[str] = []
-    remaining = max(17, int(ms))
-    while remaining > 0:
-        chunk = min(65000, remaining) if remaining > 65535 else remaining
-        lines.append(f"off {_format_led_ms(chunk)}")
-        remaining -= chunk
-    return lines
+def _try_exact_roll_gap(
+    ribbon: Sequence[str],
+    *,
+    led_count: int,
+    per_led_ms: float,
+    max_body_bytes: int,
+    max_body_lines: int,
+) -> str | None:
+    """Tier 1: Use native firmware ``roll ... linear`` when ``len(ribbon)`` divides ``led_count``."""
+    period = len(ribbon)
+    if period <= 0 or led_count % period != 0:
+        return None
+    roll_ms = max(17, int(round(led_count * per_led_ms)))
+    if roll_ms > 65535:
+        return None
+    tiled = (list(ribbon) * (led_count // period))[:led_count]
+    candidate = "\n".join(
+        [
+            _encode_positional_frame(tiled),
+            f"roll {_format_led_ms(roll_ms)} linear",
+            "repeat",
+        ]
+    )
+    if (
+        len(candidate.encode("utf-8")) <= max_body_bytes
+        and len(candidate.splitlines()) <= max_body_lines
+    ):
+        return candidate
+    return None
+
+
+def _try_exact_stagger_gap(
+    ribbon: Sequence[str],
+    *,
+    led_count: int,
+    per_led_ms: float,
+    first_band_len: int,
+    family_count: int,
+    max_body_bytes: int,
+    max_body_lines: int,
+    require_full_coverage: bool = True,
+) -> str | None:
+    """Tier 2: Exact 1-LED staggered ``linear`` ribbon partitioned via dynamic programming."""
+    period = len(ribbon)
+    if period <= 0 or per_led_ms > 65535:
+        return None
+    ribbon_edges = sum(1 for idx in range(period) if ribbon[idx] != ribbon[(idx - 1) % period])
+    if ribbon_edges == 0 or ribbon_edges * led_count > 56:
+        return None
+
+    has_dark = any(
+        all(ribbon[(led - s) % period] == "#000000" for led in range(led_count))
+        for s in range(period)
+    )
+    if has_dark:
+        cand_starts = [(-first_band_len) % period]
+    elif family_count >= 2:
+        cand_starts = [0]
+    else:
+        cand_starts = list(range(min(period, 8)))
+
+    def encode_chunk(
+        start: int,
+        u: int,
+        v: int,
+        *,
+        force_full_first: bool,
+    ) -> list[str] | None:
+        span = v - u
+        t_start = round(u * per_led_ms)
+        t_end = round(v * per_led_ms)
+        total_ms = max(17, t_end - t_start)
+        if span == 1:
+            if total_ms > 65535:
+                return None
+            prev = [ribbon[(led - (start + u)) % period] for led in range(led_count)]
+            curr = [ribbon[(led - (start + v)) % period] for led in range(led_count)]
+            if force_full_first:
+                return [f"{_encode_positional_frame(curr)} {_format_led_ms(total_ms)} linear"]
+            return [_encode_linear_step(prev, curr, total_ms)]
+
+        by_delay: dict[int, list[tuple[int, str]]] = {}
+        unchanged: list[int] = []
+        for led in range(led_count):
+            seq = [ribbon[(led - (start + u + step)) % period] for step in range(span + 1)]
+            changes = [step for step in range(span) if seq[step] != seq[step + 1]]
+            if len(changes) > 1:
+                return None
+            if len(changes) == 1:
+                delay_step = changes[0]
+                by_delay.setdefault(delay_step, []).append((led, seq[delay_step + 1]))
+            else:
+                unchanged.append(led)
+
+        if not by_delay:
+            if all(ribbon[(led - (start + v)) % period] == "#000000" for led in range(led_count)):
+                return _split_off_lines(total_ms)
+            if total_ms > 65535:
+                return None
+            return [f"0:{ribbon[(0 - (start + v)) % period]} {_format_led_ms(total_ms)}"]
+
+        if total_ms > 65535:
+            return None
+
+        segs: list[str] = []
+        max_end = 0
+        for delay_step in sorted(by_delay):
+            d_t0 = round((u + delay_step) * per_led_ms)
+            d_t1 = round((u + delay_step + 1) * per_led_ms)
+            dur = max(17, d_t1 - d_t0)
+            delay = d_t0 - t_start
+            if dur + delay > 65535:
+                return None
+            max_end = max(max_end, delay + dur)
+            items = " ".join(f"{led}:{color}" for led, color in by_delay[delay_step])
+            if delay == 0:
+                segs.append(f"{items} {_format_led_ms(dur)} linear")
+            else:
+                segs.append(f"{items} {_format_led_ms(dur)} linear {_format_led_ms(delay)}")
+
+        if max_end < total_ms:
+            if not unchanged:
+                return None
+            hold_led = unchanged[0]
+            hold_color = ribbon[(hold_led - (start + v)) % period]
+            segs.append(f"{hold_led}:{hold_color} {_format_led_ms(total_ms)}")
+
+        line = ";".join(segs)
+        if force_full_first:
+            if 0 in by_delay and max_end >= total_ms:
+                d0_dur = max(17, round((u + 1) * per_led_ms) - t_start)
+                frame1 = [ribbon[(led - (start + u + 1)) % period] for led in range(led_count)]
+                later = {
+                    led
+                    for d_step, entries in by_delay.items()
+                    if d_step > 0
+                    for led, _ in entries
+                }
+                f1_trim = [
+                    "#000000" if led in later else frame1[led]
+                    for led in range(led_count)
+                ]
+                base = (
+                    f"off {_format_led_ms(d0_dur)} linear"
+                    if all(color == "#000000" for color in f1_trim)
+                    else f"{_encode_positional_frame(f1_trim)} {_format_led_ms(d0_dur)} linear"
+                )
+                return [";".join([base] + segs[1:])]
+            return None
+
+        if 0 in by_delay and len(by_delay[0]) >= 3 and max_end >= total_ms:
+            d0_dur = max(17, round((u + 1) * per_led_ms) - t_start)
+            frame1 = [ribbon[(led - (start + u + 1)) % period] for led in range(led_count)]
+            later = {
+                led
+                for d_step, entries in by_delay.items()
+                if d_step > 0
+                for led, _ in entries
+            }
+            f1_trim = [
+                "#000000" if led in later else frame1[led]
+                for led in range(led_count)
+            ]
+            base = (
+                f"off {_format_led_ms(d0_dur)} linear"
+                if all(color == "#000000" for color in f1_trim)
+                else f"{_encode_positional_frame(f1_trim)} {_format_led_ms(d0_dur)} linear"
+            )
+            alt = ";".join([base] + segs[1:])
+            if len(alt) < len(line):
+                line = alt
+        return [line]
+
+    best: tuple[tuple[bool, int, int], str] | None = None
+    for start in cand_starts:
+        frames_all = [
+            [ribbon[(led - (start + s)) % period] for led in range(led_count)]
+            for s in range(period + 1)
+        ]
+        is_dark = [all(color == "#000000" for color in frame) for frame in frames_all]
+        nodes = (
+            [0]
+            + [
+                s
+                for s in range(1, period)
+                if not (is_dark[s] and is_dark[s - 1] and is_dark[s + 1])
+            ]
+            + [period]
+        )
+        node_count = len(nodes)
+        for omit_init in ((False, True) if is_dark[0] else (False,)):
+            init_line = None if omit_init else _encode_positional_frame(frames_all[0])
+            init_cost = 0 if omit_init else len(init_line) + 1
+            max_anim_lines = max_body_lines - (1 if omit_init else 2)
+            if max_anim_lines < 1:
+                continue
+            edges: list[list[tuple[int, list[str]]]] = [[] for _ in range(node_count)]
+            for ui in range(node_count - 1):
+                u = nodes[ui]
+                changes = [0] * led_count
+                prev_c = frames_all[u]
+                last_step = u
+                for vi in range(ui + 1, node_count):
+                    v = nodes[vi]
+                    exceeded = False
+                    for step in range(last_step + 1, v + 1):
+                        curr_c = frames_all[step]
+                        for led in range(led_count):
+                            if curr_c[led] != prev_c[led]:
+                                changes[led] += 1
+                                if changes[led] > 1:
+                                    exceeded = True
+                                    break
+                        if exceeded:
+                            break
+                        prev_c = curr_c
+                    if exceeded:
+                        break
+                    last_step = v
+                    encoded = encode_chunk(start, u, v, force_full_first=(omit_init and u == 0))
+                    if encoded is not None:
+                        edges[ui].append((vi, encoded))
+
+            dp: list[list[tuple[int, int, list[str]] | None]] = [
+                [None] * (max_anim_lines + 1) for _ in range(node_count)
+            ]
+            dp[0][0] = (0, -1, [])
+            for ui in range(node_count - 1):
+                for line_idx in range(max_anim_lines):
+                    state = dp[ui][line_idx]
+                    if state is None:
+                        continue
+                    base_bytes = state[0]
+                    if init_cost + base_bytes + 6 > max_body_bytes:
+                        continue
+                    for vi, chunk_lines in edges[ui]:
+                        next_lines = line_idx + len(chunk_lines)
+                        if next_lines > max_anim_lines:
+                            continue
+                        next_bytes = base_bytes + sum(len(item) + 1 for item in chunk_lines)
+                        if init_cost + next_bytes + 6 > max_body_bytes:
+                            continue
+                        existing = dp[vi][next_lines]
+                        if existing is None or next_bytes < existing[0]:
+                            dp[vi][next_lines] = (next_bytes, ui, chunk_lines)
+
+            for line_idx in range(1, max_anim_lines + 1):
+                final_state = dp[node_count - 1][line_idx]
+                if final_state is None:
+                    continue
+                total_bytes = init_cost + final_state[0] + 6
+                total_lines = line_idx + (1 if omit_init else 2)
+                if total_bytes <= max_body_bytes and total_lines <= max_body_lines:
+                    key = (omit_init, total_bytes, total_lines)
+                    if best is None or key < best[0]:
+                        chosen: list[str] = []
+                        cu, cl = node_count - 1, line_idx
+                        while cu > 0:
+                            entry = dp[cu][cl]
+                            assert entry is not None
+                            _, pu, chunk_lines = entry
+                            chosen.extend(reversed(chunk_lines))
+                            cu, cl = pu, cl - len(chunk_lines)
+                        chosen.reverse()
+                        prefix = [init_line] if init_line is not None else []
+                        prog = "\n".join([*prefix, *chosen, "repeat"])
+                        best = (key, prog)
+    return best[1] if best is not None else None
+
+
+def _try_ring_roll_gap(
+    families: Sequence[ModelColorFamily],
+    *,
+    led_count: int,
+    band_leds: int,
+    blank_leds: int,
+    per_led_ms: float,
+    saturation_percent: int,
+    max_body_bytes: int,
+    max_body_lines: int,
+) -> str | None:
+    """Tier 3: Smooth multi-family ``roll ... linear`` ring packing on 8-LED devices."""
+    if led_count != 8 or blank_leds >= led_count or len(families) < 2:
+        return None
+    roll_ms = max(17, int(round(led_count * per_led_ms)))
+    if roll_ms > 65535:
+        return None
+    valid_bands = [
+        b_cand
+        for b_cand in range(band_leds, 0, -1)
+        if led_count % (b_cand + blank_leds) == 0
+    ]
+    if not valid_bands:
+        return None
+    b_ring = valid_bands[0]
+    slot_len = b_ring + blank_leds
+    slots = led_count // slot_len
+    k = len(families)
+    if slots == 1:
+        turn_options: tuple[list[tuple[ModelColorFamily, ...]], ...] = (
+            [(fam,) for fam in families],
+        )
+    elif k % slots == 0:
+        turn_options = (
+            [tuple(families[i : i + slots]) for i in range(0, k, slots)],
+        )
+    else:
+        turn_options = (
+            [tuple(families[(i + j) % k] for j in range(slots)) for i in range(k)],
+            [tuple(families[(i + j) % k] for j in range(slots)) for i in range(0, k, slots)],
+        )
+
+    for turns in turn_options:
+        lines: list[str] = []
+        for grp in turns:
+            ring: list[str] = []
+            for fam in grp:
+                ring.extend(
+                    _gap_band_for_device(
+                        fam.palette,
+                        band_leds=b_ring,
+                        led_count=led_count,
+                        saturation_percent=saturation_percent,
+                    )
+                )
+                ring.extend(["#000000"] * blank_leds)
+            lines.append(_encode_positional_frame(ring))
+            lines.append(f"roll {_format_led_ms(roll_ms)} linear")
+        lines.append("repeat")
+        candidate = "\n".join(lines)
+        if (
+            len(candidate.encode("utf-8")) <= max_body_bytes
+            and len(candidate.splitlines()) <= max_body_lines
+        ):
+            return candidate
+    return None
+
+
+def _try_strided_linear_gap(
+    ribbon: Sequence[str],
+    family_ids: Sequence[int],
+    *,
+    led_count: int,
+    per_led_ms: float,
+    stride: int,
+    first_band_len: int,
+    family_count: int,
+    max_body_bytes: int,
+    max_body_lines: int,
+    require_full_coverage: bool = True,
+) -> str | None:
+    """Tier 4: Coarser-step ``linear`` ribbon that keeps traveling spacing and config order."""
+    period = len(ribbon)
+    if period <= 0:
+        return None
+    has_dark = any(
+        all(ribbon[(led - s) % period] == "#000000" for led in range(led_count))
+        for s in range(period)
+    )
+    if has_dark:
+        cand_starts = [(-first_band_len) % period]
+    elif family_count >= 2:
+        cand_starts = [0]
+    else:
+        cand_starts = list(range(min(period, stride)))
+
+    best: tuple[tuple[bool, int, int], str] | None = None
+    for start in cand_starts:
+        steps = [0]
+        cur = 0
+        while cur < period:
+            curr_frame = [ribbon[(led - (start + cur)) % period] for led in range(led_count)]
+            if all(color == "#000000" for color in curr_frame):
+                nxt = cur
+                while nxt < period and all(
+                    ribbon[(led - (start + nxt + 1)) % period] == "#000000"
+                    for led in range(led_count)
+                ):
+                    nxt += 1
+                if nxt > cur:
+                    steps.append(nxt)
+                    cur = nxt
+                    continue
+            nxt = min(period, cur + stride)
+            for probe in range(cur + 1, nxt + 1):
+                if all(
+                    ribbon[(led - (start + probe)) % period] == "#000000"
+                    for led in range(led_count)
+                ):
+                    nxt = probe
+                    break
+            steps.append(nxt)
+            cur = nxt
+
+        first_seen: dict[int, int] = {}
+        for s in steps:
+            for led in range(led_count):
+                fid = family_ids[(led - (start + s)) % period]
+                if fid >= 0 and fid not in first_seen:
+                    first_seen[fid] = len(first_seen)
+        if len(first_seen) != family_count:
+            continue
+        if [first_seen[fid] for fid in range(family_count)] != list(range(family_count)):
+            continue
+        if require_full_coverage and not all(
+            any(ribbon[(led - (start + s)) % period] != "#000000" for s in steps)
+            for led in range(led_count)
+        ):
+            continue
+
+        frames = [
+            [ribbon[(led - (start + s)) % period] for led in range(led_count)]
+            for s in steps
+        ]
+        omit_options = (
+            (False, True)
+            if all(color == "#000000" for color in frames[0])
+            else (False,)
+        )
+        for omit_init in omit_options:
+            lines: list[str] = [] if omit_init else [_encode_positional_frame(frames[0])]
+            ok = True
+            idx = 1
+            while idx < len(steps):
+                prev_f = frames[idx - 1]
+                curr_f = frames[idx]
+                dur_ms = max(
+                    17,
+                    round(steps[idx] * per_led_ms) - round(steps[idx - 1] * per_led_ms),
+                )
+                if (
+                    all(color == "#000000" for color in prev_f)
+                    and all(color == "#000000" for color in curr_f)
+                ):
+                    if idx + 1 < len(steps):
+                        nxt_dur = max(
+                            17,
+                            round(steps[idx + 1] * per_led_ms) - round(steps[idx] * per_led_ms),
+                        )
+                        if dur_ms + nxt_dur <= 65535:
+                            lines.append(
+                                _encode_linear_step(
+                                    curr_f,
+                                    frames[idx + 1],
+                                    nxt_dur,
+                                    delay_ms=dur_ms,
+                                )
+                            )
+                            idx += 2
+                            continue
+                    lines.extend(_split_off_lines(dur_ms))
+                    idx += 1
+                    continue
+                if dur_ms > 65535:
+                    ok = False
+                    break
+                if omit_init and not lines:
+                    lines.append(f"{_encode_positional_frame(curr_f)} {_format_led_ms(dur_ms)} linear")
+                else:
+                    lines.append(_encode_linear_step(prev_f, curr_f, dur_ms))
+                idx += 1
+            if not ok:
+                continue
+            lines.append("repeat")
+            candidate = "\n".join(lines)
+            nb = len(candidate.encode("utf-8"))
+            nl = len(candidate.splitlines())
+            if nb <= max_body_bytes and nl <= max_body_lines:
+                key = (omit_init, nb, nl)
+                if best is None or key < best[0]:
+                    best = (key, candidate)
+    return best[1] if best is not None else None
 
 
 def _gap_model_body(
@@ -1132,112 +1590,117 @@ def _gap_model_body(
     blank_leds: int,
     saturation_percent: int,
 ) -> str:
-    """Build a gap-independent non-wrapping sweep + blank-gap program within 512B/20L."""
+    """Build a smooth traveling-gap program within 512 bytes / 20 lines."""
     # Reserve room for a prepended `brightness N\n` line (up to 15 bytes, 1 line).
     max_body_bytes = MAX_LED_BYTES - 16
     max_body_lines = MAX_LED_LINES - 1
     per_led_ms = cycle_ms / 8.0
-    dark_ms = max(17, int(round(blank_leds * per_led_ms)))
-
-    def build_candidate(
-        subset: Sequence[ModelColorFamily],
-        cap: int,
-        stride: int,
-    ) -> str | None:
-        lines: list[str] = ["off"]
-        for family_idx, family in enumerate(subset):
-            band = _sweep_band_for_device(
-                family.palette,
-                band_leds=cap,
-                led_count=led_count,
-                saturation_percent=saturation_percent,
-            )
-            positions, needs_none = _gap_sweep_positions(len(band), led_count, stride)
-            if not positions:
-                return None
-            frames = _gap_frames_from_positions(band, led_count, positions)
-            easing = "none" if needs_none else ""
-
-            if not needs_none:
-                durs: list[int] = []
-                prev_t = 0
-                for pos in positions:
-                    t_k = int(round((pos + 1) * per_led_ms))
-                    durs.append(max(17, t_k - prev_t))
-                    prev_t = t_k
-            else:
-                lit_count = len(positions) - 1
-                total_vis = max(
-                    lit_count * 17,
-                    int(round((led_count + len(band) - 1) * per_led_ms)),
-                )
-                durs = []
-                prev_t = 0
-                for idx in range(lit_count):
-                    t_k = int(round(total_vis * (idx + 1) / lit_count))
-                    durs.append(max(17, t_k - prev_t))
-                    prev_t = t_k
-                durs.append(0)
-
-            pre_delay_ms = 0
-            if family_idx > 0:
-                max_delay = max(0, 65535 - durs[0])
-                if dark_ms <= max_delay:
-                    pre_delay_ms = dark_ms
-                elif dark_ms <= max_delay + 65535:
-                    off_part = min(65000, dark_ms - min(max_delay, dark_ms // 2))
-                    if dark_ms - off_part > max_delay:
-                        off_part = dark_ms - max_delay
-                    lines.append(f"off {_format_led_ms(off_part)}")
-                    pre_delay_ms = dark_ms - off_part
-                else:
-                    lines.extend(_split_off_lines(dark_ms))
-
-            prev = ["#000000"] * led_count
-            for step_idx, (curr, dur) in enumerate(zip(frames, durs)):
-                if dur == 0:
-                    lines.append("off")
-                else:
-                    delay_str = (
-                        _format_led_ms(pre_delay_ms)
-                        if (step_idx == 0 and pre_delay_ms > 0)
-                        else ""
-                    )
-                    lines.append(
-                        _encode_gap_frame(
-                            prev,
-                            curr,
-                            _format_led_ms(dur),
-                            easing=easing,
-                            delay_str=delay_str,
-                        )
-                    )
-                prev = list(curr)
-
-        lines.extend(_split_off_lines(dark_ms))
-        lines.append("repeat")
-        return "\n".join(lines)
 
     band_caps: list[int] = []
-    for cap in (band_leds, 4, 2, 1):
+    for cap in (band_leds, 4, 3, 2, 1):
         if cap <= band_leds and cap not in band_caps:
             band_caps.append(cap)
 
-    strides = (1, 2) if led_count == 2 else (1, 2, 3, 4, 7)
-    for limit in range(len(families), 0, -1):
-        subset = families[:limit]
-        for cap in band_caps:
-            for stride in strides:
-                candidate = build_candidate(subset, cap, stride)
-                if (
-                    candidate is not None
-                    and len(candidate.encode("utf-8")) <= max_body_bytes
-                    and len(candidate.splitlines()) <= max_body_lines
-                ):
-                    return candidate
+    for require_full_coverage in (True, False):
+        for limit in range(len(families), 0, -1):
+            subset = families[:limit]
+            for cap in band_caps:
+                bands = [
+                    _gap_band_for_device(
+                        family.palette,
+                        band_leds=cap,
+                        led_count=led_count,
+                        saturation_percent=saturation_percent,
+                    )
+                    for family in subset
+                ]
+                ribbon, family_ids = _build_traveling_ribbon(
+                    bands,
+                    blank_leds,
+                    led_count=led_count,
+                )
 
-    fallback_stride = 2 if led_count == 2 else 7
-    fallback = build_candidate(families[:1], 1, fallback_stride)
+                if require_full_coverage:
+                    exact_roll = _try_exact_roll_gap(
+                        ribbon,
+                        led_count=led_count,
+                        per_led_ms=per_led_ms,
+                        max_body_bytes=max_body_bytes,
+                        max_body_lines=max_body_lines,
+                    )
+                    if exact_roll is not None:
+                        return exact_roll
+
+                    exact_stagger = _try_exact_stagger_gap(
+                        ribbon,
+                        led_count=led_count,
+                        per_led_ms=per_led_ms,
+                        first_band_len=len(bands[0]),
+                        family_count=len(subset),
+                        max_body_bytes=max_body_bytes,
+                        max_body_lines=max_body_lines,
+                    )
+                    if exact_stagger is not None:
+                        return exact_stagger
+
+                    ring_roll = _try_ring_roll_gap(
+                        subset,
+                        led_count=led_count,
+                        band_leds=cap,
+                        blank_leds=blank_leds,
+                        per_led_ms=per_led_ms,
+                        saturation_percent=saturation_percent,
+                        max_body_bytes=max_body_bytes,
+                        max_body_lines=max_body_lines,
+                    )
+                    if ring_roll is not None:
+                        return ring_roll
+
+                    strides: tuple[int, ...] = (2, 3, 4)
+                else:
+                    strides = (2, 3, 4, 6, 8)
+
+                for stride in strides:
+                    if require_full_coverage and not (
+                        stride <= cap and (blank_leds >= led_count or stride <= blank_leds)
+                    ):
+                        continue
+                    strided = _try_strided_linear_gap(
+                        ribbon,
+                        family_ids,
+                        led_count=led_count,
+                        per_led_ms=per_led_ms,
+                        stride=stride,
+                        first_band_len=len(bands[0]),
+                        family_count=len(subset),
+                        max_body_bytes=max_body_bytes,
+                        max_body_lines=max_body_lines,
+                        require_full_coverage=require_full_coverage,
+                    )
+                    if strided is not None:
+                        return strided
+
+    bands = [
+        _gap_band_for_device(
+            families[0].palette,
+            band_leds=1,
+            led_count=led_count,
+            saturation_percent=saturation_percent,
+        )
+    ]
+    ribbon, family_ids = _build_traveling_ribbon(bands, blank_leds, led_count=led_count)
+    fallback = _try_strided_linear_gap(
+        ribbon,
+        family_ids,
+        led_count=led_count,
+        per_led_ms=per_led_ms,
+        stride=2 if led_count == 2 else 4,
+        first_band_len=len(bands[0]),
+        family_count=1,
+        max_body_bytes=max_body_bytes,
+        max_body_lines=max_body_lines,
+        require_full_coverage=False,
+    )
     assert fallback is not None
     return fallback
 
