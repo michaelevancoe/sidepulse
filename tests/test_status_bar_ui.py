@@ -2523,13 +2523,16 @@ class ModelColorsUITests(StatusBarTestCase):
         help_text = str(help_label.stringValue())
         for snippet in (
             "Band LEDs",
+            "Speed sets travel rate",
+            "puts N dark LEDs between bands",
+            "traveling smoothly with the band",
+            "Gap 0 stays the continuous wraparound ring",
+            "shorter bands, coarser steps, or drop trailing families",
             "512-byte / 20-line",
-            "Speed sets how fast the band travels",
-            "adds dark time after the band leaves",
-            "Gap 0 is the continuous wraparound ring",
-            "fully leave",
         ):
             self.assertIn(snippet, help_text)
+        self.assertNotIn("adds dark time after the band leaves", help_text)
+        self.assertNotIn("fully leave", help_text)
 
         # Continuous drag updates readout without calling save_settings until mouse release.
         with patch.object(sb, "_is_continuous_slider_drag", return_value=True):
@@ -2593,13 +2596,16 @@ class ModelColorsUITests(StatusBarTestCase):
         editor_help_text = str(self.target.model_colors_editor_band_help.stringValue())
         for snippet in (
             "Band LEDs",
+            "Speed sets travel rate",
+            "puts N dark LEDs between bands",
+            "traveling smoothly with the band",
+            "Gap 0 stays the continuous wraparound ring",
+            "shorter bands, coarser steps, or drop trailing families",
             "512-byte / 20-line",
-            "Speed sets how fast the band travels",
-            "adds dark time after the band leaves",
-            "Gap 0 is the continuous wraparound ring",
-            "fully leave",
         ):
             self.assertIn(snippet, editor_help_text)
+        self.assertNotIn("adds dark time after the band leaves", editor_help_text)
+        self.assertNotIn("fully leave", editor_help_text)
 
         self.target.reset_model_colors_editor_defaults()
         self.assertEqual(int(round(self.target.model_colors_editor_saturation_slider.doubleValue())), 100)
@@ -2748,6 +2754,97 @@ class ModelColorsUITests(StatusBarTestCase):
             self.assertFalse(self.target.model_preview_active)
             self.assertEqual(daemon_calls[-1], {"type": "stop_model_preview", "reason": "stopped"})
             self.assertEqual(self.saved, [])
+
+    def test_stage8_preview_matches_traveling_gap_hardware_programs(self):
+        from sidepulse.model_colors import default_model_color_families, working_model_program
+
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.stop_model_preview_timer)
+        self.addCleanup(self.target.virtual_status_device.hide)
+
+        builtins = default_model_color_families()
+        claude = builtins[1]
+        self.target.settings = AgentMonitorSettings().with_virtual_status_device(True)
+        self.target.refresh_settings_window()
+
+        self.target.show_model_colors_editor()
+        self.addCleanup(self.target.model_colors_editor_window.orderOut_, None)
+        preview = self.target.model_colors_editor_preview
+
+        # Default 4 built-in families in the editor preview match hardware working_model_program.
+        for gap in (0, 1, 2, 4, 8):
+            self.target.model_colors_editor_blank_stepper.setIntegerValue_(gap)
+            self.target.stepModelColorsEditorBlankLeds_(self.target.model_colors_editor_blank_stepper)
+            expected_multi = working_model_program(
+                builtins,
+                led_count=8,
+                cycle_seconds=2.0,
+                band_leds=4,
+                blank_leds=gap,
+            )
+            self.assertEqual(preview.current_program, expected_multi)
+            self.assertIsNone(preview.wasm_error)
+            self.assertIn("linear", preview.current_program)
+            self.assertNotIn("pulse", preview.current_program)
+
+        # Single-family Claude in editor preview & Notch live preview matches hardware for gaps 1, 2, 4, 8.
+        sb.set_text_control_value(
+            self.target.model_colors_editor_families,
+            sb.json.dumps([claude.to_dict()], indent=2),
+        )
+        self.target.refresh_model_colors_editor_preview()
+
+        virtual = make_device("SidePulse Notch", device_id=sb.VIRTUAL_DEVICE_ID)
+        daemon_calls = []
+
+        def fake_daemon(cmd, **_kw):
+            daemon_calls.append(cmd)
+            if cmd["type"] == "start_model_preview":
+                return {
+                    "ok": True,
+                    "model_preview": {
+                        "active": True,
+                        "id": len(daemon_calls),
+                        "label": cmd["label"],
+                        "remaining_seconds": 10.0,
+                        "end_reason": "",
+                    },
+                }
+            return {"ok": True, "stopped": True}
+
+        with (
+            patch.object(sb, "daemon_command", side_effect=fake_daemon),
+            patch.object(self.target, "status_bar_devices", return_value=[virtual]),
+        ):
+            self.target.model_colors_editor_preview_start.performClick_(None)
+            for gap in (1, 2, 4, 8):
+                self.target.model_colors_editor_blank_stepper.setIntegerValue_(gap)
+                self.target.stepModelColorsEditorBlankLeds_(self.target.model_colors_editor_blank_stepper)
+                expected_pro = working_model_program(
+                    (claude,),
+                    led_count=8,
+                    cycle_seconds=2.0,
+                    band_leds=4,
+                    blank_leds=gap,
+                )
+                expected_dot = working_model_program(
+                    (claude,),
+                    led_count=2,
+                    cycle_seconds=2.0,
+                    band_leds=4,
+                    blank_leds=gap,
+                )
+                self.assertEqual(preview.current_program, expected_pro)
+                self.assertIsNone(preview.wasm_error)
+                self.assertEqual(daemon_calls[-1]["program_8"], expected_pro)
+                self.assertEqual(daemon_calls[-1]["program_2"], expected_dot)
+                self.assertEqual(self.target.virtual_status_device.view.current_program, expected_pro)
+                self.assertIsNone(self.target.virtual_status_device.view.wasm_error)
+                if gap == 4:
+                    self.assertIn("roll 2s linear", expected_pro)
+                else:
+                    self.assertIn("250ms linear", expected_pro)
+            self.target.model_colors_editor_preview_stop.performClick_(None)
 
 
 if __name__ == "__main__":
