@@ -527,7 +527,7 @@ class ProgramState:
         if ending_context.get('agent_id') or incoming_event_name == 'SubagentStop':
             return
         ended = ending_state in {'done', 'clear'} or (
-            ending_state == 'idle' and incoming_event_name in {'Interrupt', 'turn.interrupted'}
+            ending_state == 'idle' and incoming_event_name in {'Interrupt', 'turn.interrupted', 'turn.aborted'}
         )
         if not ended:
             return
@@ -725,8 +725,11 @@ class ProgramState:
             app = status.get('app')
             context = update.get('context', {})
             if (inactive_before_ms is not None and update['updated_at'] < inactive_before_ms
-                    and sender == 'local' and status['state'] != 'done'
-                    and (update.get('_t3_scan') or is_integrated_session(scope, context))):
+                    and (
+                        sender != 'local'
+                        or (status['state'] != 'done'
+                            and (update.get('_t3_scan') or is_integrated_session(scope, context)))
+                    )):
                 continue
             updated_at = datetime.fromtimestamp(update['updated_at'] / 1000, timezone.utc)
             mode = MODES[status['state']]

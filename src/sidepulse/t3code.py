@@ -91,6 +91,60 @@ def _parse_iso_ms(value: object) -> int | None:
         return None
 
 
+_ABORT_CORE_TOKENS = frozenset({
+    "interrupt", "interrupted", "abort", "aborted", "cancel", "canceled", "cancelled",
+})
+_ABORT_QUALIFIER_TOKENS = frozenset({
+    "user", "turn", "request", "session", "run", "prompt", "provider",
+    "acp", "task", "operation", "client", "orchestrator", "error", "err", "by",
+})
+_STOPPED_EXACT_VALUES = frozenset({
+    "stopped", "user_stopped", "turn_stopped", "run_stopped", "session_stopped", "task_stopped",
+})
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def _split_reason_tokens(value: object) -> tuple[str, ...]:
+    if not isinstance(value, str):
+        return ()
+    stripped = value.strip()
+    if not stripped:
+        return ()
+    spaced = _CAMEL_BOUNDARY.sub(" ", stripped)
+    return tuple(token for token in re.split(r"[^a-zA-Z0-9]+", spaced.lower()) if token)
+
+
+def _is_abort_or_interrupt_tag(value: object) -> bool:
+    tokens = _split_reason_tokens(value)
+    if not tokens:
+        return False
+    if "_".join(tokens) in _STOPPED_EXACT_VALUES:
+        return True
+    return any(token in _ABORT_CORE_TOKENS for token in tokens) and all(
+        token in _ABORT_CORE_TOKENS or token in _ABORT_QUALIFIER_TOKENS
+        for token in tokens
+    )
+
+
+def _is_abort_or_interrupt_payload(payload: dict) -> bool:
+    for key in ("errorTag", "reason", "stopReason", "terminationReason", "errorCode", "code", "state"):
+        if _is_abort_or_interrupt_tag(payload.get(key)):
+            return True
+    error = payload.get("error")
+    if isinstance(error, str):
+        if _is_abort_or_interrupt_tag(error):
+            return True
+    elif isinstance(error, dict):
+        for key in ("tag", "errorTag", "name", "code", "type", "reason", "kind", "class"):
+            if _is_abort_or_interrupt_tag(error.get(key)):
+                return True
+    result = object_dict(payload.get("result"))
+    for key in ("stopReason", "reason", "terminationReason", "status"):
+        if _is_abort_or_interrupt_tag(result.get(key)):
+            return True
+    return False
+
+
 def parse_event(line: bytes, thread_from_file: str | None = None) -> ProviderEvent | None:
     prefix, marker, entry = line.partition(b"] ")
     stream, separator, body = entry.partition(b": ")
@@ -131,6 +185,8 @@ def parse_event(line: bytes, thread_from_file: str | None = None) -> ProviderEve
         tool = string(data.get("toolName")) or string(data.get("tool_name")) or string(payload.get("title"))
         tool = tool or tool_type or "Tool"
     state = event_state(name, payload)
+    if name == "turn.completed" and state == "idle":
+        name = "turn.interrupted"
     kind = REQUESTS.get(name) or RESOLUTIONS.get(name)
     if kind and payload.get("kind") == "user-input":
         kind = "question"
@@ -180,7 +236,7 @@ def acp_request_event(frame: dict, thread: str | None, date: int) -> ProviderEve
         return None
     payload = object_dict(frame.get("payload"))
     method = string(payload.get("method"))
-    status = string(payload.get("status"))
+    status = (string(payload.get("status")) or "").strip().lower()
     model = extract_model_from_payload(payload)
     event_date = _parse_iso_ms(frame.get("createdAt")) or date
     name, state = None, None
@@ -188,12 +244,26 @@ def acp_request_event(frame: dict, thread: str | None, date: int) -> ProviderEve
         if status == "started":
             name, state = "turn.started", "working"
         elif status == "succeeded":
-            name, state = "turn.completed", "done"
-        elif status in {"cancelled", "canceled", "aborted", "interrupted"}:
+            if _is_abort_or_interrupt_payload(payload):
+                name, state = "turn.interrupted", "idle"
+            else:
+                name, state = "turn.completed", "done"
+        elif status in {"cancelled", "canceled", "aborted", "interrupted", "stopped"}:
             name, state = "turn.interrupted", "idle"
         elif status == "failed":
-            error_tag = (string(payload.get("errorTag")) or "").lower()
-            name, state = ("turn.interrupted", "idle") if error_tag == "interrupt" else ("turn.aborted", "error")
+            name, state = (
+                ("turn.interrupted", "idle")
+                if _is_abort_or_interrupt_payload(payload)
+                else ("turn.aborted", "error")
+            )
+    elif method == "session/cancel":
+        if status == "started":
+            return ProviderEvent(
+                provider, thread_id, event_date, "turn.cancel_requested", None, None, None, None, None, None,
+                native=True, acp_request=True, model=model,
+            )
+        if status == "succeeded":
+            name, state = "turn.interrupted", "idle"
     elif method == "session/close" and status == "succeeded":
         name, state = "session.exited", "clear"
     elif method in {"initialize", "session/new", "session/load", "session/resume"} and status == "started":
@@ -268,8 +338,13 @@ def codex_native_event(packet: dict, direction: object, thread: str, date: int) 
         elif method == "turn/started":
             name, state = "turn.started", "working"
         elif method == "turn/completed":
-            name = "turn.completed"
-            state = event_state(name, {"state": object_dict(params.get("turn")).get("status")})
+            turn = object_dict(params.get("turn"))
+            turn_status = turn.get("status")
+            if _is_abort_or_interrupt_tag(turn_status):
+                name, state = "turn.interrupted", "idle"
+            else:
+                name = "turn.completed"
+                state = event_state(name, {"state": turn_status})
         elif method == "thread/status/changed":
             name = "thread.state.changed"
             state = event_state(name, {"state": object_dict(params.get("status")).get("type")})
@@ -335,8 +410,11 @@ def claude_native_event(packet: dict, direction: object, thread: str, date: int)
                 break
         name, state = "item.completed", "working"
     elif direction == "incoming" and message_type == "result":
-        name = "turn.completed"
-        state = "error" if packet.get("is_error") is True else "done"
+        if _is_abort_or_interrupt_tag(packet.get("subtype")) or _is_abort_or_interrupt_payload(packet):
+            name, state = "turn.interrupted", "idle"
+        else:
+            name = "turn.completed"
+            state = "error" if packet.get("is_error") is True else "done"
     if state or native_id or cwd or title or model:
         return ProviderEvent("claude", thread, date, name, native_id, cwd, kind, state, tool, request_id,
                              native=True, title=title, question=question, model=model)
@@ -345,7 +423,11 @@ def claude_native_event(packet: dict, direction: object, thread: str, date: int)
 
 def event_state(name: str, payload: dict) -> str | None:
     state = (string(payload.get("state")) or "").lower()
-    if name in {"turn.completed", "turn.aborted"}:
+    if name in {"turn.interrupted", "turn.aborted"}:
+        return "idle"
+    if name == "turn.completed":
+        if _is_abort_or_interrupt_tag(state) or _is_abort_or_interrupt_payload(payload):
+            return "idle"
         return "error" if state in FAILED_STATES else "done"
     if name == "session.exited":
         return "clear"
@@ -361,6 +443,8 @@ def event_state(name: str, payload: dict) -> str | None:
     if name in {"thread.state.changed", "session.state.changed"}:
         if state in {"idle", "ready"}:
             return "done" if state == "idle" else "idle"
+        if _is_abort_or_interrupt_tag(state):
+            return "idle"
         if state in FAILED_STATES:
             return "error"
         if state in {"busy", "running", "active"}:
@@ -386,6 +470,7 @@ class ThreadStatus:
     previous_burst_started_at: int = 0
     last_prompt_started_at: int = 0
     last_inner_completed_at: int = 0
+    cancel_requested_at: int = 0
 
     def apply(self, event: ProviderEvent) -> None:
         self.session_id = event.native_id or self.session_id
@@ -395,6 +480,10 @@ class ThreadStatus:
         if event.acp_request and event.event == "session.started":
             self.active_prompts = 0
             self.last_inner_completed_at = 0
+            self.cancel_requested_at = 0
+            return
+        if event.acp_request and event.event == "turn.cancel_requested":
+            self.cancel_requested_at = max(self.cancel_requested_at, event.date)
             return
         if event.state is None:
             return
@@ -405,9 +494,16 @@ class ThreadStatus:
                         self.previous_burst_started_at = self.burst_started_at
                     self.burst_started_at = event.date
                     self.last_inner_completed_at = 0
+                    self.cancel_requested_at = 0
                 self.active_prompts += 1
                 self.last_prompt_started_at = event.date
             elif event.event in {"turn.completed", "turn.interrupted", "turn.aborted"}:
+                if (
+                    event.event == "turn.aborted"
+                    and self.burst_started_at > 0
+                    and self.cancel_requested_at >= self.burst_started_at
+                ):
+                    event = replace(event, event="turn.interrupted", state="idle")
                 if self.active_prompts > 0:
                     self.active_prompts -= 1
                 if self.active_prompts > 0:
@@ -419,6 +515,7 @@ class ThreadStatus:
                 self.previous_burst_started_at = 0
                 self.last_prompt_started_at = 0
                 self.last_inner_completed_at = 0
+                self.cancel_requested_at = 0
         if event.ends_wait:
             for request_id in self.pending:
                 self.question_messages.pop(request_id, None)
@@ -542,11 +639,12 @@ def monitoring_status_label(status: dict) -> str:
     return "Enabled · Reading provider logs"
 
 
-def database_signature(database: Path) -> tuple[int | None, int | None]:
+def database_signature(database: Path) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
     versions = []
     for path in (database, database.with_name(f"{database.name}-wal")):
         try:
-            versions.append(path.stat().st_mtime_ns)
+            info = path.stat()
+            versions.append((info.st_mtime_ns, info.st_size))
         except OSError:
             versions.append(None)
     return tuple(versions)
@@ -782,6 +880,8 @@ class _V2TurnRecord:
     status: str | None
     started_at: int | None
     completed_at: int | None
+    provider_thread_id: str | None = None
+    ordinal: int | None = None
 
 
 def read_v2_provider_turns(userdata: Path, thread_ids: set[str]) -> dict[tuple[str, str], V2TurnState] | None:
@@ -799,14 +899,17 @@ def read_v2_provider_turns(userdata: Path, thread_ids: set[str]) -> dict[tuple[s
                 placeholders = ", ".join("?" for _ in batch)
                 rows = db.execute(
                     f"""SELECT pt.thread_id, pt.provider, pt.updated_at, pt.payload_json,
-                               t.ordinal, t.status, t.started_at, t.completed_at
+                               pt.provider_thread_id, t.ordinal, t.status, t.started_at, t.completed_at
                         FROM orchestration_v2_projection_provider_threads pt
                         LEFT JOIN orchestration_v2_projection_provider_turns t
                           ON t.provider_thread_id = pt.provider_thread_id
                         WHERE pt.thread_id IN ({placeholders})""",
                     tuple(batch),
                 )
-                for thread_id, raw_provider, pt_updated, payload_json, ordinal, turn_status, started_at, completed_at in rows:
+                for (
+                    thread_id, raw_provider, pt_updated, payload_json,
+                    provider_thread_id, ordinal, turn_status, started_at, completed_at,
+                ) in rows:
                     provider = _normalize_provider(raw_provider)
                     thread = string(thread_id)
                     if not provider or not thread:
@@ -822,7 +925,9 @@ def read_v2_provider_turns(userdata: Path, thread_ids: set[str]) -> dict[tuple[s
                     pt_updated_ms = _parse_iso_ms(pt_updated) or 0
                     started_ms = _parse_iso_ms(started_at)
                     completed_ms = _parse_iso_ms(completed_at)
-                    turn_rank = (started_ms or 0, ordinal if isinstance(ordinal, int) else 0, completed_ms or 0)
+                    ordinal_val = ordinal if isinstance(ordinal, int) else None
+                    ptid_str = string(provider_thread_id)
+                    turn_rank = (started_ms or 0, ordinal_val if ordinal_val is not None else 0, completed_ms or 0)
                     turn_status_str = string(turn_status)
 
                     key = (provider, thread)
@@ -835,6 +940,8 @@ def read_v2_provider_turns(userdata: Path, thread_ids: set[str]) -> dict[tuple[s
                             status=turn_status_str,
                             started_at=started_ms,
                             completed_at=completed_ms,
+                            provider_thread_id=ptid_str if turn_status_str else None,
+                            ordinal=ordinal_val if turn_status_str else None,
                         )
                         continue
                     if native_id and (not current.session_id or pt_updated_ms >= current.pt_updated_ms):
@@ -845,6 +952,72 @@ def read_v2_provider_turns(userdata: Path, thread_ids: set[str]) -> dict[tuple[s
                         current.status = turn_status_str
                         current.started_at = started_ms
                         current.completed_at = completed_ms
+                        current.provider_thread_id = ptid_str
+                        current.ordinal = ordinal_val
+
+            for rec in records.values():
+                if (
+                    (rec.status or "").strip().lower() != "failed"
+                    or rec.provider_thread_id is None
+                    or rec.ordinal is None
+                ):
+                    continue
+                provider_turn_id = None
+                run_attempt_id = None
+                turn_payload_json = None
+                try:
+                    turn_row = db.execute(
+                        """SELECT provider_turn_id, run_attempt_id, payload_json
+                           FROM orchestration_v2_projection_provider_turns
+                           WHERE provider_thread_id = ? AND ordinal = ?
+                           LIMIT 1""",
+                        (rec.provider_thread_id, rec.ordinal),
+                    ).fetchone()
+                    if turn_row is not None:
+                        provider_turn_id, run_attempt_id, turn_payload_json = turn_row
+                except sqlite3.Error:
+                    pass
+                if isinstance(turn_payload_json, str):
+                    try:
+                        turn_payload = json.loads(turn_payload_json)
+                        if isinstance(turn_payload, dict) and _is_abort_or_interrupt_payload(turn_payload):
+                            rec.status = "interrupted"
+                            continue
+                    except ValueError:
+                        pass
+                if isinstance(run_attempt_id, str) and run_attempt_id:
+                    try:
+                        run_row = db.execute(
+                            """SELECT ra.status, r.status
+                               FROM orchestration_v2_projection_run_attempts ra
+                               LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = ra.run_id
+                               WHERE ra.attempt_id = ?
+                               LIMIT 1""",
+                            (run_attempt_id,),
+                        ).fetchone()
+                        if run_row is not None and (
+                            _is_abort_or_interrupt_tag(run_row[0])
+                            or _is_abort_or_interrupt_tag(run_row[1])
+                        ):
+                            rec.status = "interrupted"
+                            continue
+                    except sqlite3.Error:
+                        pass
+                if isinstance(provider_turn_id, str) and provider_turn_id:
+                    try:
+                        item_row = db.execute(
+                            """SELECT 1
+                               FROM orchestration_v2_projection_turn_items
+                               WHERE provider_turn_id = ?
+                                 AND type IN ('run_interrupt_request', 'run_interrupt_result')
+                               LIMIT 1""",
+                            (provider_turn_id,),
+                        ).fetchone()
+                        if item_row is not None:
+                            rec.status = "interrupted"
+                            continue
+                    except sqlite3.Error:
+                        pass
     except sqlite3.Error as exc:
         message = str(exc).lower()
         if "no such table" in message or "no such column" in message:
@@ -861,12 +1034,65 @@ def read_v2_provider_turns(userdata: Path, thread_ids: set[str]) -> dict[tuple[s
     }
 
 
+def read_archived_threads(userdata: Path, thread_ids: set[str]) -> dict[str, int] | None:
+    if not thread_ids:
+        return {}
+    thread_list = list(thread_ids)
+    archived: dict[str, int] = {}
+    seen_threads: set[str] = set()
+    for filename, table in (
+        ("statev2.sqlite", "orchestration_v2_projection_threads"),
+        ("statev2.sqlite", "projection_threads"),
+        ("state.sqlite", "projection_threads"),
+    ):
+        missing = [thread for thread in thread_list if thread not in seen_threads]
+        if not missing:
+            break
+        path = userdata / filename
+        if not path.exists():
+            continue
+        try:
+            with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                for start in range(0, len(missing), 500):
+                    batch = missing[start:start + 500]
+                    placeholders = ", ".join("?" for _ in batch)
+                    rows = db.execute(
+                        f"SELECT thread_id, archived_at, deleted_at FROM {table} WHERE thread_id IN ({placeholders})",
+                        tuple(batch),
+                    )
+                    for thread_id, archived_at, deleted_at in rows:
+                        thread = string(thread_id)
+                        if not thread:
+                            continue
+                        seen_threads.add(thread)
+                        archived_str = archived_at.strip() if isinstance(archived_at, str) else ""
+                        deleted_str = deleted_at.strip() if isinstance(deleted_at, str) else ""
+                        if archived_str or deleted_str:
+                            archived[thread] = max(
+                                _parse_iso_ms(archived_str) or 0,
+                                _parse_iso_ms(deleted_str) or 0,
+                            )
+        except sqlite3.Error as exc:
+            message = str(exc).lower()
+            if "no such table" in message or "no such column" in message:
+                continue
+            return None
+    return archived
+
+
 class T3CodeSource:
-    def __init__(self, submit: Callable[..., dict], *, env: Mapping[str, str] | None = None):
+    def __init__(
+        self,
+        submit: Callable[..., dict],
+        *,
+        env: Mapping[str, str] | None = None,
+        session_timeout_seconds: float | None = None,
+    ):
         self.submit = submit
         base = t3_data_dir(os.environ if env is None else env)
         self.root = log_directory(base)
         self.home = base
+        self.session_timeout_seconds = session_timeout_seconds
         self.files: dict[Path, tuple[tuple[int, int, int], list[ProviderEvent]]] = {}
         self.reported: dict[tuple[str, str], tuple[int, dict, int | None]] = {}
         self.environment_id: str | None = None
@@ -938,6 +1164,9 @@ class T3CodeSource:
             v2_turns = {}
         v2_outcomes = {
             "interrupted": ("turn.interrupted", "idle"),
+            "cancelled": ("turn.interrupted", "idle"),
+            "canceled": ("turn.interrupted", "idle"),
+            "aborted": ("turn.interrupted", "idle"),
             "completed": ("turn.completed", "done"),
             "failed": ("turn.aborted", "error"),
         }
@@ -951,11 +1180,12 @@ class T3CodeSource:
                 status.session_id = v2.session_id
             if status.event.event == "session.exited":
                 continue
-            outcome = v2_outcomes.get(v2.status or "")
+            outcome = v2_outcomes.get((v2.status or "").strip().lower())
             if outcome and v2.completed_at is not None and cutoff_ms <= v2.completed_at <= now_ms:
                 mapped_event, mapped_state = outcome
                 if (
                     status.event.event in {"turn.completed", "turn.interrupted", "turn.aborted"}
+                    and not (status.event.event == "turn.interrupted" and mapped_state == "error")
                     and _v2_matches_burst(status, v2, terminal=True)
                     and (v2.completed_at >= status.event.date or abs(v2.completed_at - status.event.date) <= 5000)
                     and (not v2.started_at or v2.started_at <= status.event.date)
@@ -1009,8 +1239,43 @@ class T3CodeSource:
                 current.message_questions.update(status.message_questions)
                 current.question_messages = {**status.question_messages, **current.question_messages}
 
+        all_thread_ids = {thread for _, thread in threads} | {thread for _, thread in self.reported}
+        archived_threads = read_archived_threads(self.userdata, all_thread_ids)
+        archived_unavailable = archived_threads is None
+        if archived_unavailable:
+            self.retry = True
+            archived_threads = {}
+        if archived_threads:
+            for key, (date, report, _) in list(self.reported.items()):
+                archived_at = archived_threads.get(key[1])
+                if archived_at is None:
+                    continue
+                status_row = threads.get(key)
+                row_date = status_row.event.date if status_row and status_row.event else 0
+                clear_at = max(date, archived_at, row_date)
+                clear_report = {
+                    **report,
+                    "status": {"state": "clear"},
+                    "context": {**report.get("context", {}), "event_name": SESSION_CLOSED_EVENT},
+                }
+                try:
+                    self.submit(clear_report, observed_at=clear_at)
+                except (OSError, StatusError):
+                    self.retry = True
+                    continue
+                del self.reported[key]
+            threads = {key: status for key, status in threads.items() if key[1] not in archived_threads}
+
         recent = sorted(threads.items(),
                         key=lambda row: row[1].event.date)[-MAX_SESSIONS:]
+        stale_cutoff_ms: int | None = None
+        if any(key not in self.reported for key, _ in recent):
+            timeout = self.session_timeout_seconds
+            if timeout is None:
+                from .settings import load_settings
+                timeout = load_settings().session_timeout_seconds
+            if timeout is not None and timeout > 0:
+                stale_cutoff_ms = int((now - timeout) * 1000)
         recent_thread_ids = {thread for (_, thread), _ in recent}
         titles = read_thread_titles(self.userdata, recent_thread_ids)
         models = read_thread_models(self.userdata, recent_thread_ids)
@@ -1029,6 +1294,11 @@ class T3CodeSource:
                 thread_title = previous_context.get("title")
             thread_model = models.get(key[1]) or status.model or previous_context.get("model")
             report = status.report(self.environment_id, thread_title, thread_model)
+            if previous is None:
+                if archived_unavailable and report["status"]["state"] == "error":
+                    continue
+                if stale_cutoff_ms is not None and date < stale_cutoff_ms:
+                    continue
             wait_cleared_at = None
             if report["status"]["state"] in {"working", "error"} and not status.event.ends_wait:
                 wait_cleared_at = status.wait_cleared_at

@@ -83,7 +83,7 @@ def test_multiple_sources_replay_guards_and_lru_share_one_limit():
 
 def test_active_count_keeps_sessions_from_distinct_sources_separate(daemon):
     service, server = daemon
-    event = {**update(), 'context': {'provider':'claude', 'session_id':'same-name', 'origin':'VS Code'}}
+    event = {**update(), 'updated_at': int(time.time() * 1000), 'context': {'provider':'claude', 'session_id':'same-name', 'origin':'VS Code'}}
     for sender in ('computer-a', 'computer-b'):
         service.program_state.receive_update(sender, event)
     view = DaemonMonitor(server.path).snapshot()
@@ -314,7 +314,7 @@ def test_shared_mobile_accounting_fixtures(case):
         for update in updates:
             state.receive_update('source', update)
         # Fixture timestamps share the same fixed clock as both mobile suites.
-        with patch('datetime.datetime') as clock:
+        with patch('datetime.datetime') as clock, patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings()):
             clock.now.return_value = datetime.fromtimestamp(2000, timezone.utc)
             assert names[ProgramMonitor(state).snapshot().aggregate.mode] == expected
 
