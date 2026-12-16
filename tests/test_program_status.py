@@ -673,3 +673,180 @@ def test_blocked_anonymous_leftover_survives_conversation_end(store):
         not (event['scope'] in blocked_scopes and event['status']['state'] == 'clear')
         for _, event in store.pending_events('phone')
     )
+
+
+def test_stale_relayed_sessions_expire_on_session_timeout_while_link_stays_up(store):
+    from sidepulse.models import AgentMode
+    from sidepulse.program_status import bridge_update
+    from sidepulse.program_transport import sender_identity
+
+    real_datetime = datetime
+    t0 = real_datetime(2026, 12, 15, 20, 0, tzinfo=timezone.utc)
+    t0_ms = int(t0.timestamp() * 1000)
+    relay_sender = sender_identity('https://bridge.example.test', 'chan-1234567890')
+    assert relay_sender.startswith('relay-')
+
+    def relay_msg(scope: str, state: str, *, seq: int = 1, updated_at_ms: int = t0_ms, model: str | None = None):
+        payload = {
+            'v': 1,
+            'type': 'program_status',
+            'publisher': 'vm-publisher',
+            'scope': scope,
+            'seq': seq,
+            'updated_at': updated_at_ms,
+            'status': {'state': state, 'app': 'antigravity', **({'msg': 'Stale error'} if state == 'error' else {})},
+            'context': {
+                'provider': 'antigravity',
+                'session_id': f'vm-{scope}',
+                'source_name': 'macbook-vm2',
+                **({'model': model} if model else {}),
+            },
+        }
+        return bridge_update(payload)
+
+    relayed_states = [
+        ('relayed-error', 'error'),
+        ('relayed-blocked', 'blocked'),
+        ('relayed-working', 'working'),
+        ('relayed-idle', 'idle'),
+        ('relayed-done', 'done'),
+    ]
+    for scope, state in relayed_states:
+        assert store.receive_update(relay_sender, relay_msg(scope, state))
+
+    # Local working session (renewed later) + local third-party OSC 7501 session (stays exempt).
+    store.submit(hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'local-work'}), observed_at=t0_ms)
+    store.submit({**report('working'), 'scope': 'third-party-osc'}, observed_at=t0_ms)
+
+    monitor = ProgramMonitor(store)
+    sim_now = [t0 + timedelta(minutes=30)]
+
+    with patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings(session_timeout_seconds=3600)), \
+         patch('datetime.datetime') as clock:
+        clock.now.side_effect = lambda tz=None: sim_now[0]
+        clock.fromtimestamp.side_effect = real_datetime.fromtimestamp
+
+        # Before timeout: relayed error outranks local working.
+        snapshot = monitor.snapshot()
+        assert snapshot.aggregate.mode == AgentMode.BLOCKED_ERROR
+        assert any(row.origin == relay_sender and row.mode == AgentMode.BLOCKED_ERROR for row in snapshot.statuses)
+
+        # Keep the relay link up and keep only the local working session fresh while advancing past 60m.
+        fresh_ms = int((t0 + timedelta(minutes=50)).timestamp() * 1000)
+        store.submit(
+            hook_report('claude', {'hook_event_name': 'PreToolUse', 'session_id': 'local-work', 'tool_name': 'Bash'}),
+            observed_at=fresh_ms,
+        )
+        store.retain_senders({'local', relay_sender})
+        sim_now[0] = t0 + timedelta(minutes=61)
+
+        snapshot = monitor.snapshot()
+        assert snapshot.aggregate.mode == AgentMode.TOOL_RUNNING
+        assert all(not row.is_relay for row in snapshot.statuses + snapshot.stale_statuses)
+        assert [row.display_name for row in snapshot.statuses if row.display_name == 'third-party-osc'] == ['third-party-osc']
+
+        # Clear local sessions -> aggregate drops to IDLE_READY (no stale relayed error holding lights).
+        clear_ms = int(sim_now[0].timestamp() * 1000)
+        store.submit(
+            {**report('clear'), 'scope': hook_report('claude', {'hook_event_name': 'Stop', 'session_id': 'local-work'})['scope']},
+            observed_at=clear_ms,
+        )
+        store.submit({**report('clear'), 'scope': 'third-party-osc'}, observed_at=clear_ms)
+        snapshot = monitor.snapshot()
+        assert snapshot.aggregate.mode == AgentMode.IDLE_READY
+        assert snapshot.statuses == ()
+        assert snapshot.stale_statuses == ()
+
+        # Old seq replay for the expired relayed session is still rejected; a newer seq + timestamp revives it.
+        assert not store.receive_update(relay_sender, relay_msg('relayed-error', 'error', seq=1, updated_at_ms=t0_ms))
+        assert store.receive_update(relay_sender, relay_msg('relayed-error', 'working', seq=2, updated_at_ms=clear_ms))
+        snapshot = monitor.snapshot()
+        assert snapshot.aggregate.mode == AgentMode.WORKING
+        assert len(snapshot.statuses) == 1
+        assert snapshot.statuses[0].origin == relay_sender
+
+
+def test_fresh_relayed_working_session_keeps_model_color_and_multi_model_travel(store):
+    from sidepulse.led_status import program_for_agent_snapshot
+    from sidepulse.model_colors import ModelColorSettings, working_model_program
+    from sidepulse.models import AgentMode
+    from sidepulse.program_status import bridge_update
+    from sidepulse.program_transport import sender_identity
+
+    real_datetime = datetime
+    t0 = real_datetime(2026, 12, 15, 20, 0, tzinfo=timezone.utc)
+    t0_ms = int(t0.timestamp() * 1000)
+    relay_sender = sender_identity('https://bridge.example.test', 'chan-vm2-travel')
+
+    def vm_update(scope: str, state: str, *, seq: int, updated_at_ms: int, model: str | None = None):
+        return bridge_update({
+            'v': 1,
+            'type': 'program_status',
+            'publisher': 'vm2-publisher',
+            'scope': scope,
+            'seq': seq,
+            'updated_at': updated_at_ms,
+            'status': {'state': state, 'app': 'antigravity'},
+            'context': {
+                'provider': 'antigravity',
+                'session_id': f'vm2-{scope}',
+                'source_name': 'macbook-vm2',
+                **({'model': model} if model else {}),
+            },
+        })
+
+    # Stale relayed error at t0 alongside fresh relayed Gemini + local Claude sessions.
+    assert store.receive_update(relay_sender, vm_update('stale-err', 'error', seq=1, updated_at_ms=t0_ms))
+    assert store.receive_update(relay_sender, vm_update('fresh-vm', 'working', seq=1, updated_at_ms=t0_ms, model='gemini-4-neon'))
+    store.submit(
+        hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'local-claude', 'model': 'claude-opus-4-6'}),
+        observed_at=t0_ms,
+    )
+
+    monitor = ProgramMonitor(store)
+    settings = AgentMonitorSettings(session_timeout_seconds=3600)
+    sim_now = [t0 + timedelta(minutes=10)]
+
+    with patch('sidepulse.settings.load_settings', return_value=settings), \
+         patch('datetime.datetime') as clock:
+        clock.now.side_effect = lambda tz=None: sim_now[0]
+        clock.fromtimestamp.side_effect = real_datetime.fromtimestamp
+
+        # Before timeout, relayed error holds Ask state.
+        before = monitor.snapshot()
+        assert before.aggregate.mode == AgentMode.BLOCKED_ERROR
+
+        # Keep local Claude and relayed Gemini fresh while stale-err stops updating; relay link remains up.
+        t50_ms = int((t0 + timedelta(minutes=50)).timestamp() * 1000)
+        assert store.receive_update(relay_sender, vm_update('fresh-vm', 'working', seq=2, updated_at_ms=t50_ms, model='gemini-4-neon'))
+        store.submit(
+            hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'local-claude', 'model': 'claude-opus-4-6'}),
+            observed_at=t50_ms,
+        )
+        store.retain_senders({'local', relay_sender})
+        sim_now[0] = t0 + timedelta(minutes=61)
+
+        after = monitor.snapshot()
+        assert after.aggregate.mode == AgentMode.WORKING
+        assert len(after.statuses) == 2
+
+        relay_rows = [row for row in after.statuses if row.is_relay]
+        assert len(relay_rows) == 1
+        relay_row = relay_rows[0]
+        assert relay_row.origin.startswith('relay-')
+        assert relay_row.mode == AgentMode.WORKING
+        assert relay_row.model == 'gemini-4-neon'
+
+        program = program_for_agent_snapshot(after.aggregate.mode, after.statuses, settings=settings, led_count=8)
+        assert '#D97757' in program  # Claude
+        assert '#3186FF' in program  # Gemini
+        mc = ModelColorSettings()
+        expected = working_model_program(
+            (mc.resolve_family('claude-opus-4-6'), mc.resolve_family('gemini-4-neon')),
+            led_count=8,
+            cycle_seconds=mc.cycle_seconds,
+            band_leds=mc.band_leds,
+            blank_leds=mc.blank_leds,
+            saturation_percent=mc.saturation_percent,
+        )
+        assert program == expected

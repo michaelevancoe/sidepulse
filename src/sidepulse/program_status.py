@@ -724,10 +724,13 @@ class ProgramState:
             status = update['status']
             app = status.get('app')
             context = update.get('context', {})
-            if (inactive_before_ms is not None and update['updated_at'] < inactive_before_ms
-                    and sender == 'local' and status['state'] != 'done'
-                    and (update.get('_t3_scan') or is_integrated_session(scope, context))):
-                continue
+            if inactive_before_ms is not None and update['updated_at'] < inactive_before_ms:
+                if sender != 'local':
+                    continue
+                if status['state'] != 'done' and (
+                    update.get('_t3_scan') or is_integrated_session(scope, context)
+                ):
+                    continue
             updated_at = datetime.fromtimestamp(update['updated_at'] / 1000, timezone.utc)
             mode = MODES[status['state']]
             detail_mode = context.get('mode')
