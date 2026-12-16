@@ -3,7 +3,7 @@
     "blocked_error": "purple-attention",
     "completed": "purple-complete",
     "idle_ready": "purple-idle",
-    "lid_closed": "lid-closed",
+    "lid_closed": "purple-lid-closed",
     "lid_open": "purple-lid-open",
     "long_task_progress": "purple-tide",
     "tool_running": "purple-tide",

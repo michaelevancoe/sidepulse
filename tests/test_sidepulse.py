@@ -42,6 +42,7 @@ from sidepulse.battery import (
 )
 from sidepulse import collector as collector_module
 from sidepulse import cli as cli_module
+from sidepulse.color_editing import hex_to_hsv, hex_to_rgb
 from sidepulse.collector import (
     AgentMonitor,
     LiveAgentMonitor,
@@ -168,8 +169,10 @@ from sidepulse.settings import (
     AGENT_ANIMATION_PURPLE_ATTENTION,
     AGENT_ANIMATION_PURPLE_COMPLETE,
     AGENT_ANIMATION_PURPLE_IDLE,
+    AGENT_ANIMATION_PURPLE_LID_CLOSED,
     AGENT_ANIMATION_PURPLE_LID_OPEN,
     AGENT_ANIMATION_PURPLE_TIDE,
+    AGENT_ANIMATIONS_SCHEMA_VERSION,
     AGENT_ANIMATION_SOLID_GREEN,
     AGENT_ANIMATION_WORKING_MODES,
     CLOSED_LID_AWAKE_AGENTS,
@@ -4475,24 +4478,37 @@ class AgentMonitorTests(unittest.TestCase):
             "purple-idle-2.LED",
         )
         self.assertIn(
-            "2:#9F009F 3:#FF00FF 4:#FF00FF 5:#9F009F 2s ease",
+            "2:#5A009F 3:#9000FF 4:#9000FF 5:#5A009F 2s ease",
             builtin_animation_program(AGENT_ANIMATION_PURPLE_IDLE, 8),
         )
         self.assertIn(
-            "1:#FF00FF 760ms pulse 260ms",
+            "1:#9000FF 760ms pulse 260ms",
             builtin_animation_program(AGENT_ANIMATION_PURPLE_TIDE, 2),
         )
         self.assertIn(
-            "#FF00FF 1.6s pulse",
+            "#FF0000 1.6s pulse",
             builtin_animation_program(AGENT_ANIMATION_PURPLE_ATTENTION, 8),
         )
         self.assertEqual(
             builtin_animation_program(AGENT_ANIMATION_PURPLE_COMPLETE, 8),
-            "#FF00FF 320ms cosine",
+            "#9000FF 320ms cosine",
         )
         self.assertIn(
-            "#FF00FF 220ms ease",
+            "#00FF00 220ms ease",
             builtin_animation_program(AGENT_ANIMATION_PURPLE_LID_OPEN, 8),
+        )
+        self.assertEqual(
+            builtin_animation_file_name(AGENT_ANIMATION_PURPLE_LID_CLOSED, 2),
+            "purple-lid-closed-2.LED",
+        )
+        self.assertEqual(
+            builtin_animation_file_name(AGENT_ANIMATION_PURPLE_LID_CLOSED, 8),
+            "purple-lid-closed-8.LED",
+        )
+        self.assertTrue(
+            builtin_animation_program(AGENT_ANIMATION_PURPLE_LID_CLOSED, 8).startswith(
+                "#00FF00 180ms ease\n"
+            )
         )
         self.assertEqual(
             builtin_animation_file_name(AGENT_ANIMATION_NEON_IDLE, 2),
@@ -4646,35 +4662,98 @@ class AgentMonitorTests(unittest.TestCase):
                 self.assertLess(outer_peak, mid_peak)
                 self.assertLess(mid_peak, center_peak)
 
-    def test_purple_profile_uses_ff00ff_for_every_colored_animation(self) -> None:
-        purple_animations = (
+    def test_purple_profile_uses_truer_purple_red_attention_and_green_lid_animations(self) -> None:
+        violet_animations = (
+            AGENT_ANIMATION_PURPLE_IDLE,
             AGENT_ANIMATION_PURPLE_TIDE,
-            AGENT_ANIMATION_PURPLE_ATTENTION,
             AGENT_ANIMATION_PURPLE_COMPLETE,
-            AGENT_ANIMATION_PURPLE_LID_OPEN,
         )
         for led_count in (2, 8):
-            for animation_id in purple_animations:
+            for animation_id in violet_animations:
                 with self.subTest(animation=animation_id, leds=led_count):
-                    self.assertEqual(
-                        set(
-                            re.findall(
-                                r"#[0-9A-Fa-f]{6}",
-                                builtin_animation_program(animation_id, led_count),
-                            )
-                        ),
-                        {"#FF00FF"},
-                    )
+                    program = builtin_animation_program(animation_id, led_count)
+                    validate_led_text(program)
+                    colors = re.findall(r"#[0-9A-Fa-f]{6}", program)
+                    self.assertTrue(colors)
+                    for color in colors:
+                        hue, saturation, value = hex_to_hsv(color)
+                        red, green, blue = hex_to_rgb(color)
+                        self.assertGreaterEqual(hue, 270.0)
+                        self.assertLessEqual(hue, 280.0)
+                        self.assertGreater(blue, red)
+                        self.assertGreater(saturation, 0.9)
+                        self.assertGreater(value, 0.5)
+
         self.assertEqual(
             builtin_animation_program(AGENT_ANIMATION_PURPLE_IDLE, 2),
-            "off 2s\n0:#FF00FF 1:#FF00FF 2s ease\nrepeat",
+            "off 2s\n0:#9000FF 1:#9000FF 2s ease\nrepeat",
         )
         self.assertEqual(
             builtin_animation_program(AGENT_ANIMATION_PURPLE_IDLE, 8),
             "off 2s\n"
-            "2:#9F009F 3:#FF00FF 4:#FF00FF 5:#9F009F 2s ease\n"
+            "2:#5A009F 3:#9000FF 4:#9000FF 5:#5A009F 2s ease\n"
             "repeat",
         )
+        self.assertEqual(
+            builtin_animation_program(AGENT_ANIMATION_PURPLE_COMPLETE, 8),
+            "#9000FF 320ms cosine",
+        )
+        # Keep peak brightness on primary and outer gradient LEDs.
+        self.assertEqual(max(hex_to_rgb("#9000FF")), 255)
+        self.assertEqual(max(hex_to_rgb("#5A009F")), 159)
+
+        # Waiting for Input and Blocked / Error use full red #FF0000 and keep amber-pulse shape.
+        attention_program = builtin_animation_program(AGENT_ANIMATION_PURPLE_ATTENTION, 8)
+        validate_led_text(attention_program)
+        self.assertEqual(attention_program, "off\n#FF0000 1.6s pulse\nrepeat")
+        self.assertEqual(
+            re.sub(r"#[0-9A-Fa-f]{6}", "#COLOR", attention_program),
+            re.sub(r"#[0-9A-Fa-f]{6}", "#COLOR", builtin_animation_program(AGENT_ANIMATION_AMBER_PULSE, 8)),
+        )
+
+        # Lid Open and Lid Closed in the Purple profile use bright green #00FF00.
+        for led_count in (2, 8):
+            with self.subTest(lid="open", leds=led_count):
+                lid_open = builtin_animation_program(AGENT_ANIMATION_PURPLE_LID_OPEN, led_count)
+                validate_led_text(lid_open)
+                self.assertEqual(set(re.findall(r"#[0-9A-Fa-f]{6}", lid_open)), {"#00FF00"})
+                self.assertEqual(
+                    re.sub(r"#[0-9A-Fa-f]{6}", "#COLOR", lid_open),
+                    re.sub(r"#[0-9A-Fa-f]{6}", "#COLOR", builtin_animation_program(AGENT_ANIMATION_LID_OPEN, led_count)),
+                )
+            with self.subTest(lid="closed", leds=led_count):
+                lid_closed = builtin_animation_program(AGENT_ANIMATION_PURPLE_LID_CLOSED, led_count)
+                validate_led_text(lid_closed)
+                lines = lid_closed.splitlines()
+                self.assertEqual(lines[0], "#00FF00 180ms ease")
+                self.assertEqual(
+                    "\n".join(lines[1:]),
+                    builtin_animation_program(AGENT_ANIMATION_LID_CLOSED, led_count),
+                )
+
+        # Shared lid-closed used by Cyan, Ember, and Neon remains untouched.
+        self.assertEqual(
+            set(re.findall(r"#[0-9A-Fa-f]{6}", builtin_animation_program(AGENT_ANIMATION_LID_CLOSED, 8))),
+            {"#000000"},
+        )
+
+        # Every Purple animation is accepted by the WASM LED engine when available.
+        try:
+            from sidepulse.led_wasm import LedWasmUnavailableError, SdLedWasmController
+            for led_count in (2, 8):
+                controller = SdLedWasmController(led_count=led_count)
+                for anim_id in (
+                    AGENT_ANIMATION_PURPLE_IDLE,
+                    AGENT_ANIMATION_PURPLE_TIDE,
+                    AGENT_ANIMATION_PURPLE_ATTENTION,
+                    AGENT_ANIMATION_PURPLE_COMPLETE,
+                    AGENT_ANIMATION_PURPLE_LID_OPEN,
+                    AGENT_ANIMATION_PURPLE_LID_CLOSED,
+                ):
+                    controller.reset(0)
+                    controller.parse(builtin_animation_program(anim_id, led_count), 0)
+        except (ImportError, LedWasmUnavailableError):
+            pass
 
     def test_ember_profile_uses_f23819_as_its_primary_color(self) -> None:
         ember_animations = (
@@ -5979,6 +6058,7 @@ class AgentMonitorTests(unittest.TestCase):
             AGENT_ANIMATION_PURPLE_ATTENTION,
             AGENT_ANIMATION_PURPLE_COMPLETE,
             AGENT_ANIMATION_PURPLE_LID_OPEN,
+            AGENT_ANIMATION_PURPLE_LID_CLOSED,
             AGENT_ANIMATION_NEON_IDLE,
             AGENT_ANIMATION_NEON_ROLL,
             AGENT_ANIMATION_NEON_ATTENTION,
@@ -6080,7 +6160,7 @@ class AgentMonitorTests(unittest.TestCase):
         )
         self.assertEqual(
             purple.agent_animation_id(ANIMATION_STATE_LID_CLOSED),
-            AGENT_ANIMATION_LID_CLOSED,
+            AGENT_ANIMATION_PURPLE_LID_CLOSED,
         )
 
         neon = settings.with_applied_agent_animation_profile(
@@ -6169,6 +6249,86 @@ class AgentMonitorTests(unittest.TestCase):
                 AGENT_ANIMATION_PROFILE_PURPLE,
             },
         )
+
+    def test_stage10_legacy_purple_profile_migrates_lid_closed_and_keeps_custom_profiles(self) -> None:
+        legacy_purple_animations = {
+            AgentMode.IDLE_READY.value: {"style": AGENT_ANIMATION_PURPLE_IDLE, "custom_program": ""},
+            AgentMode.WORKING.value: {"style": AGENT_ANIMATION_PURPLE_TIDE, "custom_program": ""},
+            AgentMode.TOOL_RUNNING.value: {"style": AGENT_ANIMATION_PURPLE_TIDE, "custom_program": ""},
+            AgentMode.WAITING_FOR_INPUT.value: {"style": AGENT_ANIMATION_PURPLE_ATTENTION, "custom_program": ""},
+            AgentMode.LONG_TASK_PROGRESS.value: {"style": AGENT_ANIMATION_PURPLE_TIDE, "custom_program": ""},
+            AgentMode.BLOCKED_ERROR.value: {"style": AGENT_ANIMATION_PURPLE_ATTENTION, "custom_program": ""},
+            AgentMode.COMPLETED.value: {"style": AGENT_ANIMATION_PURPLE_COMPLETE, "custom_program": ""},
+            AgentMode.UNKNOWN.value: {"style": AGENT_ANIMATION_PURPLE_IDLE, "custom_program": ""},
+            ANIMATION_STATE_LID_OPEN: {"style": AGENT_ANIMATION_PURPLE_LID_OPEN, "custom_program": ""},
+            ANIMATION_STATE_LID_CLOSED: {"style": AGENT_ANIMATION_LID_CLOSED, "custom_program": ""},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            custom_id = "custom:my-wave"
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "agent_list": {"session_timeout_seconds": 1800},
+                        "agent_animations": legacy_purple_animations,
+                        "custom_agent_animations": {
+                            custom_id: {
+                                "name": "My Wave",
+                                "program": "off\n#123456 1s pulse\nrepeat",
+                            }
+                        },
+                        "agent_animation_profiles": {
+                            "profile:my-saved": {
+                                "name": "My Saved",
+                                "animations": {
+                                    mode: (
+                                        custom_id
+                                        if mode == AgentMode.WORKING.value
+                                        else legacy_purple_animations[mode]["style"]
+                                    )
+                                    for mode in ANIMATION_STATES
+                                },
+                            }
+                        },
+                    }
+                )
+            )
+            loaded = load_settings(settings_path)
+            self.assertEqual(loaded.session_timeout_seconds, 1800)
+            self.assertEqual(loaded.agent_animations_version, AGENT_ANIMATIONS_SCHEMA_VERSION)
+            self.assertEqual(
+                loaded.agent_animation_id(ANIMATION_STATE_LID_CLOSED),
+                AGENT_ANIMATION_PURPLE_LID_CLOSED,
+            )
+            self.assertEqual(
+                loaded.matching_agent_animation_profile_id(),
+                AGENT_ANIMATION_PROFILE_PURPLE,
+            )
+            self.assertIn(custom_id, loaded.custom_agent_animations)
+            self.assertEqual(
+                loaded.custom_agent_animations[custom_id].program,
+                "off\n#123456 1s pulse\nrepeat",
+            )
+            self.assertIn("profile:my-saved", loaded.agent_animation_profiles)
+            saved_profile = loaded.agent_animation_profiles["profile:my-saved"]
+            self.assertEqual(saved_profile.animations[AgentMode.WORKING.value], custom_id)
+            self.assertEqual(
+                saved_profile.animations[AgentMode.IDLE_READY.value],
+                AGENT_ANIMATION_PURPLE_IDLE,
+            )
+
+            # Once saved at v2, explicitly selecting lid-closed is preserved on reload.
+            explicit_lid = loaded.with_agent_animation(
+                ANIMATION_STATE_LID_CLOSED,
+                AGENT_ANIMATION_LID_CLOSED,
+            )
+            save_settings(explicit_lid, settings_path)
+            reloaded = load_settings(settings_path)
+            self.assertEqual(
+                reloaded.agent_animation_id(ANIMATION_STATE_LID_CLOSED),
+                AGENT_ANIMATION_LID_CLOSED,
+            )
+            self.assertIsNone(reloaded.matching_agent_animation_profile_id())
 
     def test_animation_profile_json_is_self_contained_and_importable(self) -> None:
         settings = AgentMonitorSettings()
