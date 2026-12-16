@@ -244,3 +244,60 @@ def test_antigravity_hook_lifecycle_for_user_canceled_and_uppercase_error(tmp_pa
         assert snapshot.aggregate.active_count == 1
     finally:
         state.close()
+
+
+def test_stop_termination_reason_aborted_and_cancel_with_error_map_to_interrupt(tmp_path, monkeypatch, capsys):
+    from sidepulse.models import AgentMode
+    from sidepulse.program_presentation import ProgramMonitor
+
+    base = {
+        "conversationId": "session-aborted",
+        "workspacePaths": ["/work/example"],
+        "transcriptPath": "/a/antigravity-cli/brain/session-aborted/log",
+    }
+
+    canceled_with_err = normalize_payload("Stop", {**base, "terminationReason": "USER_CANCELED", "error": "Request canceled"})
+    assert canceled_with_err["hook_event_name"] == "Interrupt"
+
+    for reason in ("ABORTED", "USER_ABORTED", "CANCELED", "CANCELLED", "INTERRUPTED", "TURN_ABORTED"):
+        assert normalize_payload("Stop", {**base, "terminationReason": reason})["hook_event_name"] == "Interrupt"
+        assert normalize_payload("Stop", {**base, "terminationReason": reason, "error": "aborted"})["hook_event_name"] == "Interrupt"
+
+    for real_err in (
+        {"terminationReason": "ERROR"},
+        {"terminationReason": "MAX_STEPS_EXCEEDED"},
+        {"terminationReason": "model_stop", "error": "Connection lost"},
+    ):
+        assert normalize_payload("Stop", {**base, **real_err})["hook_event_name"] == "StopFailure"
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SIDEPULSE_DISABLE_EVENT_SOCKET", raising=False)
+
+    state = ProgramState(publisher="test-sidepulse")
+    monitor = ProgramMonitor(state)
+    log = tmp_path / "antigravity.jsonl"
+    monkeypatch.setattr("sidepulse.program_transport.submit_status", lambda report, **kw: state.submit(report))
+    monkeypatch.setattr("sidepulse.hook.write_hook_status_audit", lambda *args, **kwargs: None)
+
+    def run_hook(event, extra):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({**base, **extra})))
+        assert hook_log_main("antigravity", log, event=event) == 0
+        return json.loads(capsys.readouterr().out)
+
+    try:
+        assert run_hook("PreInvocation", {"lastUserInput": "Run work"}) == {}
+        assert monitor.snapshot().aggregate.mode == AgentMode.WORKING
+
+        assert run_hook("Stop", {"terminationReason": "ABORTED", "error": "Turn aborted"}) == {}
+        (status,) = state.statuses()
+        assert (status.mode, status.event_name) == (AgentMode.IDLE_READY, "Interrupt")
+        assert monitor.snapshot().aggregate.mode == AgentMode.IDLE_READY
+
+        assert run_hook("PreInvocation", {"lastUserInput": "Retry work"}) == {}
+        assert run_hook("Stop", {"terminationReason": "model_stop", "error": "Connection lost"}) == {}
+        (status,) = state.statuses()
+        assert (status.mode, status.event_name) == (AgentMode.BLOCKED_ERROR, "StopFailure")
+        assert monitor.snapshot().aggregate.mode == AgentMode.BLOCKED_ERROR
+    finally:
+        state.close()

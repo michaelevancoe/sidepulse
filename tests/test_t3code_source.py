@@ -1329,3 +1329,277 @@ def test_t3_acp_reconciles_with_statev2_before_merging_with_canon(source):
 
     row, = state.statuses()
     assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.IDLE_READY, "turn.interrupted")
+
+
+def test_t3_acp_aborted_and_cancelled_prompt_paths_map_to_idle_while_real_errors_stay_error(source):
+    t3, _, state = source
+    now = time.time()
+
+    aborted_tags = [
+        "AbortError",
+        "Aborted",
+        "Cancelled",
+        "Canceled",
+        "RequestCancelled",
+        "TurnAborted",
+        "UserCanceled",
+        "Stopped",
+    ]
+    abort_tags_log = t3.root / "events.abort-tags.log"
+    for idx, tag in enumerate(aborted_tags):
+        thread = f"abort-tag-{idx}"
+        add(abort_tags_log, [
+            acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread=thread),
+            acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread=thread, errorTag=tag),
+        ])
+
+    # AcpRequestError with cancellation JSON-RPC code or aborted reason.
+    add(t3.root / "events.abort-code.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="abort-code"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="abort-code", errorTag="AcpRequestError", errorCode=-32800),
+    ])
+    add(t3.root / "events.abort-reason.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="abort-reason"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="abort-reason", errorTag="AcpRequestError", reason="aborted"),
+    ])
+
+    # session/prompt succeeded carrying stopReason="cancelled".
+    add(t3.root / "events.succeeded-cancel.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="succeeded-cancel"),
+        acp_request_line(now - 10, "session/prompt", "succeeded", provider="antigravity", thread="succeeded-cancel", result={"stopReason": "cancelled"}),
+    ])
+
+    # session/cancel preceding a failed session/prompt (with AcpRequestError or no errorTag).
+    add(t3.root / "events.session-cancel-acp.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="session-cancel-acp"),
+        acp_request_line(now - 12, "session/cancel", "succeeded", provider="antigravity", thread="session-cancel-acp"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="session-cancel-acp", errorTag="AcpRequestError"),
+    ])
+    add(t3.root / "events.session-cancel-plain.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="session-cancel-plain"),
+        acp_request_line(now - 12, "session/cancel", "started", provider="antigravity", thread="session-cancel-plain"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="session-cancel-plain"),
+    ])
+
+    # Real errors stay BLOCKED_ERROR / turn.aborted, and a follow-up prompt after cancel can still fail.
+    add(t3.root / "events.real-provider-error.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="real-provider-error"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="real-provider-error", errorTag="ProviderError"),
+    ])
+    add(t3.root / "events.real-acp-error.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="real-acp-error"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="real-acp-error", errorTag="AcpRequestError"),
+    ])
+    add(t3.root / "events.real-rate-limit.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="real-rate-limit"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="real-rate-limit", errorTag="RateLimitError"),
+    ])
+    add(t3.root / "events.real-conn-abort.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="real-conn-abort"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="real-conn-abort", errorTag="ConnectionAborted"),
+    ])
+    add(t3.root / "events.followup-error.log", [
+        acp_request_line(now - 30, "session/prompt", "started", provider="antigravity", thread="followup-error"),
+        acp_request_line(now - 25, "session/cancel", "succeeded", provider="antigravity", thread="followup-error"),
+        acp_request_line(now - 20, "session/prompt", "failed", provider="antigravity", thread="followup-error"),
+        acp_request_line(now - 15, "session/prompt", "started", provider="antigravity", thread="followup-error"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="followup-error", errorTag="ProviderError"),
+    ])
+
+    t3.poll(now=now)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+
+    for idx in range(len(aborted_tags)):
+        tid = f"abort-tag-{idx}"
+        assert (rows[tid].mode, rows[tid].event_name) == (AgentMode.IDLE_READY, "turn.interrupted")
+    for tid in ("abort-code", "abort-reason", "succeeded-cancel", "session-cancel-acp", "session-cancel-plain"):
+        assert (rows[tid].mode, rows[tid].event_name) == (AgentMode.IDLE_READY, "turn.interrupted")
+
+    for tid in ("real-provider-error", "real-acp-error", "real-rate-limit", "real-conn-abort", "followup-error"):
+        assert (rows[tid].mode, rows[tid].event_name) == (AgentMode.BLOCKED_ERROR, "turn.aborted")
+
+
+def test_t3_acp_statev2_cancelled_delayed_unwind_and_failed_does_not_clobber_interrupt(source):
+    import sqlite3
+    from contextlib import closing
+
+    t3, _, state = source
+    now = time.time()
+
+    # 1. Explicit ACP interrupt must NOT be overwritten to BLOCKED_ERROR by statev2 failed turn.
+    for thread, end_line in [
+        ("t-int-tag", acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="t-int-tag", errorTag="Interrupt")),
+        ("t-abort-tag", acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="t-abort-tag", errorTag="AbortError")),
+        ("t-status-cancel", acp_request_line(now - 10, "session/prompt", "cancelled", provider="antigravity", thread="t-status-cancel")),
+        ("t-sess-cancel", acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="t-sess-cancel", errorTag="AcpRequestError")),
+    ]:
+        lines = [acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread=thread)]
+        if thread == "t-sess-cancel":
+            lines.append(acp_request_line(now - 12, "session/cancel", "succeeded", provider="antigravity", thread=thread))
+        lines.append(end_line)
+        add(t3.root / f"events.{thread}.log", lines)
+
+    # 2. statev2 turn statuses cancelled/canceled/aborted/stopped reconcile failed prompt to idle.
+    for thread in ("v2-cancelled", "v2-canceled", "v2-aborted", "v2-stopped"):
+        add(t3.root / f"events.{thread}.log", [
+            acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread=thread),
+            acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread=thread),
+        ])
+
+    # 3. Delayed ACP unwind (> 5s after statev2 completed_at) still reconciles interrupted turn.
+    add(t3.root / "events.v2-delayed.log", [
+        acp_request_line(now - 60, "session/prompt", "started", provider="antigravity", thread="v2-delayed"),
+        acp_request_line(now - 5, "session/prompt", "failed", provider="antigravity", thread="v2-delayed"),
+    ])
+
+    # 4. Linked orchestration_v2_projection_runs / run_attempts cancelled overrides provider_turns failed,
+    # while a genuinely failed run stays BLOCKED_ERROR.
+    add(t3.root / "events.v2-run-cancel.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="v2-run-cancel"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="v2-run-cancel"),
+    ])
+    add(t3.root / "events.v2-run-fail.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="v2-run-fail"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="v2-run-fail"),
+    ])
+
+    with closing(sqlite3.connect(t3.userdata / "statev2.sqlite")) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        with db:
+            db.execute("""CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+            )""")
+            db.execute("""CREATE TABLE orchestration_v2_projection_provider_turns (
+                provider_turn_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider_thread_id TEXT,
+                run_attempt_id TEXT,
+                ordinal INTEGER,
+                status TEXT,
+                started_at TEXT,
+                completed_at TEXT
+            )""")
+            db.execute("""CREATE TABLE orchestration_v2_projection_run_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                run_id TEXT,
+                status TEXT
+            )""")
+            db.execute("""CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                status TEXT
+            )""")
+
+            rows_specs = [
+                ("t-int-tag", "failed", now - 20, now - 10, "failed", "failed"),
+                ("t-abort-tag", "failed", now - 20, now - 10, "failed", "failed"),
+                ("t-status-cancel", "failed", now - 20, now - 10, "failed", "failed"),
+                ("t-sess-cancel", "failed", now - 20, now - 10, "failed", "failed"),
+                ("v2-cancelled", "cancelled", now - 20, now - 10, "cancelled", "cancelled"),
+                ("v2-canceled", "canceled", now - 20, now - 10, "canceled", "canceled"),
+                ("v2-aborted", "aborted", now - 20, now - 10, "aborted", "aborted"),
+                ("v2-stopped", "stopped", now - 20, now - 10, "stopped", "stopped"),
+                ("v2-delayed", "interrupted", now - 60, now - 20, "interrupted", "interrupted"),
+                ("v2-run-cancel", "failed", now - 20, now - 10, "cancelled", "cancelled"),
+                ("v2-run-fail", "failed", now - 20, now - 10, "failed", "failed"),
+            ]
+            for thread, turn_st, sa, ca, att_st, run_st in rows_specs:
+                pt_id = f"pt-{thread}"
+                run_id = f"run-{thread}"
+                att_id = f"att-{thread}"
+                conv_id = f"conv-{thread}"
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?)",
+                    (pt_id, thread, "antigravity", iso_at(sa), json.dumps({"nativeThreadRef": {"nativeId": conv_id}})),
+                )
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)",
+                    (run_id, thread, run_st),
+                )
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?, ?, ?, ?)",
+                    (att_id, thread, run_id, att_st),
+                )
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (f"turn-{thread}", thread, pt_id, att_id, 1, turn_st, iso_at(sa), iso_at(ca)),
+                )
+
+    t3.poll(now=now)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+
+    for thread in (
+        "t-int-tag", "t-abort-tag", "t-status-cancel", "t-sess-cancel",
+        "v2-cancelled", "v2-canceled", "v2-aborted", "v2-stopped",
+        "v2-delayed", "v2-run-cancel",
+    ):
+        assert (rows[thread].mode, rows[thread].event_name) == (AgentMode.IDLE_READY, "turn.interrupted"), thread
+
+    assert (rows["v2-run-fail"].mode, rows["v2-run-fail"].event_name) == (AgentMode.BLOCKED_ERROR, "turn.aborted")
+
+
+def test_t3_canon_and_native_aborted_turns_map_to_idle_while_failed_stays_error(source):
+    t3, _, state = source
+    now = time.time()
+
+    # CANON aborted / interrupted turns -> IDLE_READY / turn.interrupted.
+    add(t3.root / "events.c-aborted-empty.log", [
+        line(now - 20, "turn.started", thread="c-aborted-empty"),
+        line(now - 10, "turn.aborted", {}, thread="c-aborted-empty"),
+    ])
+    add(t3.root / "events.c-aborted-state.log", [
+        line(now - 20, "turn.started", thread="c-aborted-state"),
+        line(now - 10, "turn.aborted", {"state": "aborted"}, thread="c-aborted-state"),
+    ])
+    add(t3.root / "events.c-aborted-reason.log", [
+        line(now - 20, "turn.started", thread="c-aborted-reason"),
+        line(now - 10, "turn.aborted", {"state": "failed", "reason": "user_canceled"}, thread="c-aborted-reason"),
+    ])
+    add(t3.root / "events.c-completed-int.log", [
+        line(now - 20, "turn.started", thread="c-completed-int"),
+        line(now - 10, "turn.completed", {"state": "interrupted"}, thread="c-completed-int"),
+    ])
+    add(t3.root / "events.c-interrupted.log", [
+        line(now - 20, "turn.started", thread="c-interrupted"),
+        line(now - 10, "turn.interrupted", {}, thread="c-interrupted"),
+    ])
+
+    # CANON real failed turns stay BLOCKED_ERROR.
+    add(t3.root / "events.c-failed.log", [
+        line(now - 20, "turn.started", thread="c-failed"),
+        line(now - 10, "turn.aborted", {"state": "failed"}, thread="c-failed"),
+    ])
+
+    # Codex native interrupted vs failed.
+    add(t3.root / "events.codex-int.log", [
+        native_line(now - 20, "codex", "incoming", {"method": "turn/started", "params": {"threadId": "codex-int"}}),
+        native_line(now - 10, "codex", "incoming", {"method": "turn/completed", "params": {"threadId": "codex-int", "turn": {"status": "interrupted"}}}),
+    ])
+    add(t3.root / "events.codex-fail.log", [
+        native_line(now - 20, "codex", "incoming", {"method": "turn/started", "params": {"threadId": "codex-fail"}}),
+        native_line(now - 10, "codex", "incoming", {"method": "turn/completed", "params": {"threadId": "codex-fail", "turn": {"status": "failed"}}}),
+    ])
+
+    # Claude native interrupted vs real error.
+    add(t3.root / "events.claude-int.log", [
+        native_line(now - 20, "claudeAgent", "outgoing", {"type": "prompt.offer", "session_id": "claude-int"}),
+        native_line(now - 10, "claudeAgent", "incoming", {"type": "result", "subtype": "interrupted", "session_id": "claude-int", "is_error": True}),
+    ])
+    add(t3.root / "events.claude-fail.log", [
+        native_line(now - 20, "claudeAgent", "outgoing", {"type": "prompt.offer", "session_id": "claude-fail"}),
+        native_line(now - 10, "claudeAgent", "incoming", {"type": "result", "subtype": "error_during_execution", "session_id": "claude-fail", "is_error": True}),
+    ])
+
+    t3.poll(now=now)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+
+    for tid in ("c-aborted-empty", "c-aborted-state", "c-aborted-reason", "c-completed-int", "c-interrupted", "codex-int", "claude-int"):
+        assert (rows[tid].mode, rows[tid].event_name) == (AgentMode.IDLE_READY, "turn.interrupted"), tid
+
+    for tid in ("c-failed", "codex-fail", "claude-fail"):
+        assert rows[tid].mode == AgentMode.BLOCKED_ERROR, tid
