@@ -1329,3 +1329,244 @@ def test_t3_acp_reconciles_with_statev2_before_merging_with_canon(source):
 
     row, = state.statuses()
     assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.IDLE_READY, "turn.interrupted")
+
+
+def test_t3_acp_aborted_and_cancelled_turns_map_to_idle_while_real_errors_stay_error(source):
+    t3, log, state = source
+    now = time.time()
+
+    add(log, [
+        # Abort / cancel errorTags on failed session/prompt -> idle/turn.interrupted.
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="ag-abort-tag"),
+        acp_request_line(now - 18, "session/prompt", "failed", provider="antigravity", thread="ag-abort-tag", errorTag="AbortError"),
+        acp_request_line(now - 19, "session/prompt", "started", provider="antigravity", thread="ag-cancel-tag"),
+        acp_request_line(now - 17, "session/prompt", "failed", provider="antigravity", thread="ag-cancel-tag", errorTag="UserCancelled"),
+        # Mixed-case status="ABORTED" -> idle/turn.interrupted.
+        acp_request_line(now - 16, "session/prompt", "started", provider="antigravity", thread="ag-upper-aborted"),
+        acp_request_line(now - 15, "session/prompt", "ABORTED", provider="antigravity", thread="ag-upper-aborted"),
+        # session/prompt succeeded with stopReason="cancelled" -> idle/turn.interrupted.
+        acp_request_line(now - 14, "session/prompt", "started", provider="antigravity", thread="ag-stop-reason"),
+        acp_request_line(now - 13, "session/prompt", "succeeded", provider="antigravity", thread="ag-stop-reason", result={"stopReason": "cancelled"}),
+        # session/cancel followed by untagged session/prompt failed -> idle/turn.interrupted.
+        acp_request_line(now - 12, "session/prompt", "started", provider="antigravity", thread="ag-session-cancel"),
+        acp_request_line(now - 11, "session/cancel", "succeeded", provider="antigravity", thread="ag-session-cancel"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="ag-session-cancel"),
+        # Real provider failure without cancel -> stays BLOCKED_ERROR.
+        acp_request_line(now - 9, "session/prompt", "started", provider="antigravity", thread="ag-real-error"),
+        acp_request_line(now - 8, "session/prompt", "failed", provider="antigravity", thread="ag-real-error", errorTag="ProviderError"),
+    ])
+    t3.poll(now=now)
+
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    for tid in ("ag-abort-tag", "ag-cancel-tag", "ag-upper-aborted", "ag-stop-reason", "ag-session-cancel"):
+        assert (rows[tid].mode, rows[tid].event_name) == (AgentMode.IDLE_READY, "turn.interrupted")
+    assert (rows["ag-real-error"].mode, rows["ag-real-error"].event_name) == (AgentMode.BLOCKED_ERROR, "turn.aborted")
+
+
+def test_t3_acp_interrupted_prompt_not_overwritten_by_statev2_failed_turn(source):
+    import sqlite3
+    from contextlib import closing
+
+    t3, log, state = source
+    now = time.time()
+
+    # Exact live failure mode: ACP log explicitly flags Interrupt, while statev2 records turn status="failed".
+    add(log, [
+        acp_request_line(now - 20, "session/prompt", "started", provider="grok", thread="t-interrupt-v2-failed"),
+        acp_request_line(now - 15, "session/prompt", "failed", provider="grok", thread="t-interrupt-v2-failed", errorTag="Interrupt"),
+        # statev2 cancelled status on a succeeded prompt -> idle.
+        acp_request_line(now - 14, "session/prompt", "started", provider="antigravity", thread="t-v2-cancelled"),
+        acp_request_line(now - 10, "session/prompt", "succeeded", provider="antigravity", thread="t-v2-cancelled"),
+        # statev2 cancelled run promoting a failed turn -> idle.
+        acp_request_line(now - 12, "session/prompt", "started", provider="antigravity", thread="t-v2-run-cancelled"),
+        acp_request_line(now - 8, "session/prompt", "failed", provider="antigravity", thread="t-v2-run-cancelled"),
+        # Real Antigravity failure: succeeded prompt + statev2 failed turn and failed run -> stays BLOCKED_ERROR.
+        acp_request_line(now - 7, "session/prompt", "started", provider="antigravity", thread="t-v2-real-fail"),
+        acp_request_line(now - 3, "session/prompt", "succeeded", provider="antigravity", thread="t-v2-real-fail"),
+    ])
+    write_v2_state(
+        t3.userdata,
+        threads=[
+            ("pt-1", "t-interrupt-v2-failed", "grok", iso_at(now - 20), json.dumps({"nativeThreadRef": {"nativeId": "conv-1"}})),
+            ("pt-2", "t-v2-cancelled", "antigravity", iso_at(now - 14), json.dumps({"nativeThreadRef": {"nativeId": "conv-2"}})),
+            ("pt-3", "t-v2-run-cancelled", "antigravity", iso_at(now - 12), json.dumps({"nativeThreadRef": {"nativeId": "conv-3"}})),
+            ("pt-4", "t-v2-real-fail", "antigravity", iso_at(now - 7), json.dumps({"nativeThreadRef": {"nativeId": "conv-4"}})),
+        ],
+        turns=[
+            ("turn-1", "pt-1", 1, "failed", iso_at(now - 20), iso_at(now - 15)),
+            ("turn-2", "pt-2", 1, "cancelled", iso_at(now - 14), iso_at(now - 10)),
+            ("turn-3", "pt-3", 1, "failed", iso_at(now - 12), iso_at(now - 8)),
+            ("turn-4", "pt-4", 1, "failed", iso_at(now - 7), iso_at(now - 3)),
+        ],
+    )
+    with closing(sqlite3.connect(t3.userdata / "statev2.sqlite")) as db:
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                ordinal INTEGER,
+                provider TEXT,
+                status TEXT,
+                requested_at TEXT,
+                completed_at TEXT
+            )""")
+            db.execute(
+                "INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("run-3", "t-v2-run-cancelled", 1, "antigravity", "cancelled", iso_at(now - 12), iso_at(now - 8)),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("run-4", "t-v2-real-fail", 1, "antigravity", "failed", iso_at(now - 7), iso_at(now - 3)),
+            )
+
+    t3.poll(now=now)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert (rows["t-interrupt-v2-failed"].mode, rows["t-interrupt-v2-failed"].event_name) == (
+        AgentMode.IDLE_READY, "turn.interrupted",
+    )
+    assert (rows["t-v2-cancelled"].mode, rows["t-v2-cancelled"].event_name) == (
+        AgentMode.IDLE_READY, "turn.interrupted",
+    )
+    assert (rows["t-v2-run-cancelled"].mode, rows["t-v2-run-cancelled"].event_name) == (
+        AgentMode.IDLE_READY, "turn.interrupted",
+    )
+    assert (rows["t-v2-real-fail"].mode, rows["t-v2-real-fail"].event_name) == (
+        AgentMode.BLOCKED_ERROR, "turn.aborted",
+    )
+
+
+def test_t3_canon_and_native_aborted_turns_map_to_idle_while_failed_stays_error(source):
+    t3, log, state = source
+    now = time.time()
+
+    codex_log = t3.root / "events.codex-abort.log"
+    claude_log = t3.root / "events.claude-abort.log"
+    add(log, [
+        line(now - 10, "turn.started", thread="canon-aborted", provider="claudeAgent"),
+        line(now - 9, "turn.aborted", {"state": "failed"}, thread="canon-aborted", provider="claudeAgent"),
+        line(now - 8, "turn.started", thread="canon-interrupted", provider="claudeAgent"),
+        line(now - 7, "turn.interrupted", thread="canon-interrupted", provider="claudeAgent"),
+        line(now - 6, "turn.started", thread="canon-completed-aborted", provider="claudeAgent"),
+        line(now - 5, "turn.completed", {"state": "aborted"}, thread="canon-completed-aborted", provider="claudeAgent"),
+        line(now - 4, "turn.started", thread="canon-real-failed", provider="codex"),
+        line(now - 3, "turn.completed", {"state": "failed"}, thread="canon-real-failed", provider="codex"),
+    ])
+    add(codex_log, [
+        native_line(now - 10, "codex", "incoming", {"method": "turn/started", "params": {"threadId": "codex-native-1"}}),
+        native_line(now - 6, "codex", "incoming", {"method": "turn/completed", "params": {"threadId": "codex-native-1", "turn": {"status": "interrupted"}}}),
+    ])
+    add(claude_log, [
+        native_line(now - 10, "claudeAgent", "outgoing", {"type": "prompt.offer", "session_id": "claude-native-1"}),
+        native_line(now - 6, "claudeAgent", "incoming", {"type": "result", "session_id": "claude-native-1", "is_error": True, "subtype": "interrupted"}),
+    ])
+
+    t3.poll(now=now)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    for tid in ("canon-aborted", "canon-interrupted", "canon-completed-aborted", "codex-abort", "claude-abort"):
+        assert rows[tid].mode == AgentMode.IDLE_READY
+    assert rows["canon-real-failed"].mode == AgentMode.BLOCKED_ERROR
+
+
+def test_t3_replay_after_restart_ignores_archived_and_long_finished_errors(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from sidepulse.program_presentation import ProgramMonitor
+    from sidepulse.program_transport import sender_identity
+
+    home = tmp_path / "t3"
+    userdata = home / "userdata"
+    log_dir = userdata / "logs" / "provider"
+    log_dir.mkdir(parents=True)
+    (userdata / "environment-id").write_text("environment\n")
+
+    now = time.time()
+    # 1. Archived thread whose log ended with turn.aborted / error 5 minutes ago.
+    archived_log = log_dir / "events.archived-err.log"
+    add(archived_log, [
+        acp_request_line(now - 360, "session/prompt", "started", provider="antigravity", thread="archived-err"),
+        acp_request_line(now - 300, "session/prompt", "failed", provider="antigravity", thread="archived-err", errorTag="ProviderError"),
+    ])
+    # 2. Deleted thread whose log ended with error 4 minutes ago.
+    deleted_log = log_dir / "events.deleted-err.log"
+    add(deleted_log, [
+        acp_request_line(now - 300, "session/prompt", "started", provider="antigravity", thread="deleted-err"),
+        acp_request_line(now - 240, "session/prompt", "failed", provider="antigravity", thread="deleted-err", errorTag="ProviderError"),
+    ])
+    # 3. Long-finished unarchived thread whose log ended with error 2 hours ago (> 60m timeout, < 24h MAX_FILE_AGE).
+    long_finished_log = log_dir / "events.old-err.log"
+    add(long_finished_log, [
+        acp_request_line(now - 7300, "session/prompt", "started", provider="antigravity", thread="old-err"),
+        acp_request_line(now - 7200, "session/prompt", "failed", provider="antigravity", thread="old-err", errorTag="ProviderError"),
+    ])
+    # 4. Fresh unarchived thread with a recent real error 3 minutes ago.
+    fresh_err_log = log_dir / "events.fresh-err.log"
+    add(fresh_err_log, [
+        acp_request_line(now - 240, "session/prompt", "started", provider="antigravity", thread="fresh-err"),
+        acp_request_line(now - 180, "session/prompt", "failed", provider="antigravity", thread="fresh-err", errorTag="ProviderError"),
+    ])
+
+    with closing(sqlite3.connect(userdata / "statev2.sqlite")) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        with db:
+            db.execute("""CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT,
+                archived_at TEXT,
+                deleted_at TEXT
+            )""")
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+                ("archived-err", "Archived Error Thread", iso_at(now - 240), None),
+            )
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+                ("deleted-err", "Deleted Error Thread", None, iso_at(now - 200)),
+            )
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+                ("old-err", "Old Error Thread", None, None),
+            )
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+                ("fresh-err", "Fresh Error Thread", None, None),
+            )
+
+    # Simulate service restart: brand-new ProgramState + brand-new T3CodeSource, plus a relay receiver.
+    vm_state = ProgramState(publisher="vm2")
+    mac_state = ProgramState(publisher="macbook")
+    relay_sender = sender_identity("https://relay.example.test", "vm2-channel-12345")
+    t3 = T3CodeSource(vm_state.submit, env={"T3CODE_HOME": str(home)}, session_timeout_seconds=3600)
+    t3.poll(now=now)
+
+    # Relay everything the restarted VM emitted to the MacBook receiver.
+    for number, event in vm_state.pending_events("mac-relay"):
+        mac_state.receive_update(relay_sender, event)
+        vm_state.acknowledge_event("mac-relay", number)
+
+    # Only fresh-err is reported; archived-err, deleted-err, and old-err do NOT resurrect locally or on the relay receiver.
+    vm_threads = {row.t3_link.rsplit("/", 1)[-1]: row for row in vm_state.statuses()}
+    assert set(vm_threads) == {"fresh-err"}
+    assert vm_threads["fresh-err"].mode == AgentMode.BLOCKED_ERROR
+
+    mac_rows = mac_state.statuses()
+    assert len(mac_rows) == 1
+    assert mac_rows[0].mode == AgentMode.BLOCKED_ERROR
+    assert mac_rows[0].display_name == "Fresh Error Thread"
+
+    # Archiving fresh-err live clears it immediately both locally and on the MacBook relay receiver.
+    with closing(sqlite3.connect(userdata / "statev2.sqlite")) as db:
+        with db:
+            db.execute(
+                "UPDATE orchestration_v2_projection_threads SET archived_at = ? WHERE thread_id = ?",
+                (iso_at(now - 10), "fresh-err"),
+            )
+    os.utime(userdata / "statev2.sqlite", (now + 1, now + 1))
+    t3.poll(now=now + 1)
+
+    for number, event in vm_state.pending_events("mac-relay"):
+        mac_state.receive_update(relay_sender, event)
+        vm_state.acknowledge_event("mac-relay", number)
+
+    assert not vm_state.statuses()
+    assert not mac_state.statuses()
+    assert ProgramMonitor(mac_state).snapshot().aggregate.mode == AgentMode.IDLE_READY

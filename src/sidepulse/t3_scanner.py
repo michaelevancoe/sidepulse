@@ -132,7 +132,9 @@ def run_scanner(socket_path: Path) -> int:
     def submit(report: dict, *, observed_at: int, wait_cleared_at: int | None = None) -> dict:
         return send("t3_report", report=report, observed_at=observed_at, wait_cleared_at=wait_cleared_at)
 
-    source = T3CodeSource(submit)
+    from .settings import load_settings
+
+    source = T3CodeSource(submit, session_timeout_seconds=lambda: load_settings().session_timeout_seconds)
     last_status = None
     while not stop.is_set():
         try:

@@ -112,12 +112,14 @@ def test_retry_after_and_retired_destinations_do_not_repeat_requests():
 
 
 def test_session_link_survives_daemon_queries_and_matches_forwarded_identity(tmp_path):
+    import time
     from urllib.parse import urlsplit, parse_qs
     state = ProgramState(publisher='source-installation')
     server = ProgramServer(state, status_socket_path(tmp_path)); server.start()
     try:
+        now_ms = int(time.time() * 1000)
         for sender in ['local', 'remote']:
-            value = {**report('release / + &?🙂'), 'publisher': state.publisher if sender == 'local' else 'other', 'seq': 1, 'updated_at': 1}
+            value = {**report('release / + &?🙂'), 'publisher': state.publisher if sender == 'local' else 'other', 'seq': 1, 'updated_at': now_ms}
             state.receive_update(sender, value)
         rows = daemon_command({'type': 'get_state'}, path=server.path)['snapshot']['statuses']
         outgoing = {value['publisher'] for _, value in state.pending_events('phone')}

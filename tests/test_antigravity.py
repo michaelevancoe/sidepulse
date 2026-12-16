@@ -187,6 +187,18 @@ def test_stop_termination_reason_normalization():
     assert max_steps["hook_event_name"] == "StopFailure"
     assert max_steps["error_details"] == "MAX_STEPS_EXCEEDED"
 
+    for reason in ("ABORTED", "CANCELLED", "CANCELED", "INTERRUPTED", "USER_ABORTED", "USER_STOPPED", "USER_INTERRUPTED"):
+        stopped = normalize_payload("Stop", {**base, "terminationReason": reason})
+        assert stopped["hook_event_name"] == "Interrupt"
+
+    # Explicit user cancel/abort wins even if an error field accompanies the Stop payload.
+    canceled_with_err = normalize_payload("Stop", {**base, "terminationReason": "USER_CANCELED", "error": "cancelled"})
+    assert canceled_with_err["hook_event_name"] == "Interrupt"
+
+    real_error = normalize_payload("Stop", {**base, "terminationReason": "model_stop", "error": "Upstream 500"})
+    assert real_error["hook_event_name"] == "StopFailure"
+    assert real_error["error_details"] == "Upstream 500"
+
 
 def test_antigravity_hook_lifecycle_for_user_canceled_and_uppercase_error(tmp_path, monkeypatch, capsys):
     from sidepulse.models import AgentMode

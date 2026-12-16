@@ -38,10 +38,20 @@ def normalize_payload(event: str | None, raw: dict[str, Any]) -> dict[str, Any] 
     elif event == "Stop":
         reason = raw.get("terminationReason")
         normalized_reason = reason.strip().lower() if isinstance(reason, str) else ""
-        if raw.get("error") or normalized_reason in {"error", "max_steps_exceeded"}:
-            payload.update(hook_event_name="StopFailure", error_details=raw.get("error") or reason)
-        elif normalized_reason in {"user_canceled", "user_cancelled"}:
+        if normalized_reason in {
+            "user_canceled",
+            "user_cancelled",
+            "canceled",
+            "cancelled",
+            "aborted",
+            "interrupted",
+            "user_aborted",
+            "user_interrupted",
+            "user_stopped",
+        }:
             payload["hook_event_name"] = "Interrupt"
+        elif raw.get("error") or normalized_reason in {"error", "max_steps_exceeded"}:
+            payload.update(hook_event_name="StopFailure", error_details=raw.get("error") or reason)
         elif raw.get("fullyIdle") is False:
             payload["sidepulse_status"] = "working"
     model = extract_model_from_payload(raw) or model_from_antigravity_transcript(

@@ -673,3 +673,151 @@ def test_blocked_anonymous_leftover_survives_conversation_end(store):
         not (event['scope'] in blocked_scopes and event['status']['state'] == 'clear')
         for _, event in store.pending_events('phone')
     )
+
+
+def test_session_timeout_expires_stale_relayed_sessions_including_blocked_error(store):
+    from sidepulse.led_status import program_for_agent_snapshot
+    from sidepulse.models import AgentMode
+    from sidepulse.program_transport import sender_identity
+
+    relay_sender = sender_identity('https://relay.example.test', 'vm2-channel-12345')
+    t0 = datetime(2026, 12, 16, 3, 0, 0, tzinfo=timezone.utc)
+    t0_ms = int(t0.timestamp() * 1000)
+
+    def relayed(scope, state, *, seq=1, updated_at=t0_ms, model=None, provider='antigravity'):
+        context = {'provider': provider, 'session_id': scope}
+        if model:
+            context['model'] = model
+        return {
+            'v': 1,
+            'type': 'program_status',
+            'publisher': 'vm2-publisher',
+            'scope': scope,
+            'seq': seq,
+            'updated_at': updated_at,
+            'status': {'state': state, 'app': provider},
+            'context': context,
+        }
+
+    # Relayed sessions across all states start at t0; local third-party OSC also starts at t0.
+    for state_name in ('error', 'working', 'blocked', 'idle', 'done'):
+        assert store.receive_update(relay_sender, relayed(f'vm-{state_name}', state_name))
+    store.submit({**report('working'), 'scope': 'third-party-local'}, observed_at=t0_ms)
+
+    # Relay link stays up throughout.
+    store.retain_senders({'local', relay_sender})
+    monitor = ProgramMonitor(store)
+    settings = AgentMonitorSettings(session_timeout_seconds=3600)
+
+    # At t0 + 50 min (within 60 min timeout): relayed error still holds Blocked/Error.
+    t_fresh = t0 + timedelta(minutes=50)
+    with patch('sidepulse.settings.load_settings', return_value=settings), patch('datetime.datetime') as clock:
+        clock.now.return_value = t_fresh
+        clock.fromtimestamp.side_effect = datetime.fromtimestamp
+        snap_before = monitor.snapshot()
+        assert snap_before.aggregate.mode == AgentMode.BLOCKED_ERROR
+        assert any(row.session_id == 'vm-error' and row.is_relay for row in snap_before.statuses)
+        error_program = program_for_agent_snapshot(snap_before.aggregate.mode, snap_before.statuses, settings=settings)
+
+    # Add a fresh local working session and a fresh relayed working session at t0 + 55 min.
+    t_active_ms = int((t0 + timedelta(minutes=55)).timestamp() * 1000)
+    store.submit(
+        hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'local-work', 'model': 'claude-opus-4-6'}),
+        observed_at=t_active_ms,
+    )
+    assert store.receive_update(
+        relay_sender,
+        relayed('vm-fresh-work', 'working', seq=1, updated_at=t_active_ms, model='gemini-4-neon'),
+    )
+    # Relay link still up.
+    store.retain_senders({'local', relay_sender})
+
+    # At t0 + 61 min: all stale t0 relayed sessions (including blocked_error and done) expire,
+    # while fresh relayed working, fresh local working, and local third-party OSC remain.
+    t_expired = t0 + timedelta(minutes=61)
+    with patch('sidepulse.settings.load_settings', return_value=settings), patch('datetime.datetime') as clock:
+        clock.now.return_value = t_expired
+        clock.fromtimestamp.side_effect = datetime.fromtimestamp
+        snap_after = monitor.snapshot()
+        assert snap_after.aggregate.mode == AgentMode.WORKING
+        visible_ids = {row.session_id for row in snap_after.statuses}
+        assert 'vm-error' not in visible_ids
+        assert 'vm-working' not in visible_ids
+        assert 'vm-blocked' not in visible_ids
+        assert 'vm-idle' not in visible_ids
+        assert 'vm-done' not in visible_ids
+        assert not snap_after.stale_statuses
+        assert 'local-work' in visible_ids
+        assert 'vm-fresh-work' in visible_ids
+        assert any(row.display_name == 'third-party-local' for row in snap_after.statuses)
+        working_program = program_for_agent_snapshot(snap_after.aggregate.mode, snap_after.statuses, settings=settings)
+        assert working_program != error_program
+
+    # Even with a short timeout (< COMPLETED_VISIBLE_SECONDS), a stale relayed done session expires.
+    short_settings = AgentMonitorSettings(session_timeout_seconds=600)
+    t_short_expired = t0 + timedelta(minutes=15)
+    with patch('sidepulse.settings.load_settings', return_value=short_settings), patch('datetime.datetime') as clock:
+        clock.now.return_value = t_short_expired
+        clock.fromtimestamp.side_effect = datetime.fromtimestamp
+        snap_short = monitor.snapshot()
+        assert all(row.session_id != 'vm-done' for row in snap_short.statuses + snap_short.stale_statuses)
+
+    # If the relay sender updates vm-error again later, it becomes live again.
+    t_revive_ms = int((t0 + timedelta(minutes=62)).timestamp() * 1000)
+    assert store.receive_update(relay_sender, relayed('vm-error', 'working', seq=2, updated_at=t_revive_ms))
+    with patch('sidepulse.settings.load_settings', return_value=settings), patch('datetime.datetime') as clock:
+        clock.now.return_value = t0 + timedelta(minutes=63)
+        clock.fromtimestamp.side_effect = datetime.fromtimestamp
+        snap_revived = monitor.snapshot()
+        assert any(row.session_id == 'vm-error' and row.mode == AgentMode.WORKING for row in snap_revived.statuses)
+
+
+def test_fresh_relayed_working_session_keeps_model_color_travel_and_relay_origin(store):
+    from sidepulse.led_status import program_for_agent_snapshot
+    from sidepulse.models import AgentMode
+    from sidepulse.program_transport import sender_identity
+
+    relay_sender = sender_identity('https://relay.example.test', 'vm2-channel-99999')
+    t0 = datetime(2026, 12, 16, 4, 0, 0, tzinfo=timezone.utc)
+    t0_ms = int(t0.timestamp() * 1000)
+
+    store.submit(
+        hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'local-opus', 'model': 'claude-opus-4-6'}),
+        observed_at=t0_ms,
+    )
+    assert store.receive_update(
+        relay_sender,
+        {
+            'v': 1,
+            'type': 'program_status',
+            'publisher': 'vm2-publisher',
+            'scope': 'vm2-neon-scope',
+            'seq': 1,
+            'updated_at': t0_ms,
+            'status': {'state': 'working', 'app': 'antigravity'},
+            'context': {'provider': 'antigravity', 'session_id': 'vm2-neon', 'model': 'gemini-4-neon'},
+        },
+    )
+
+    monitor = ProgramMonitor(store)
+    settings = AgentMonitorSettings(session_timeout_seconds=3600)
+    with patch('sidepulse.settings.load_settings', return_value=settings), patch('datetime.datetime') as clock:
+        clock.now.return_value = t0 + timedelta(minutes=5)
+        clock.fromtimestamp.side_effect = datetime.fromtimestamp
+        snap = monitor.snapshot()
+
+    assert snap.aggregate.mode == AgentMode.WORKING
+    assert snap.aggregate.active_count == 2
+    relayed_rows = [row for row in snap.statuses if row.is_relay]
+    assert len(relayed_rows) == 1
+    assert relayed_rows[0].origin == relay_sender
+    assert relayed_rows[0].origin.startswith('relay-')
+    assert relayed_rows[0].model == 'gemini-4-neon'
+    assert relayed_rows[0].mode == AgentMode.WORKING
+
+    # Multi-model travel includes both the local Claude model and the fresh relayed Gemini model.
+    single_local = tuple(row for row in snap.statuses if not row.is_relay)
+    prog_both = program_for_agent_snapshot(snap.aggregate.mode, snap.statuses, settings=settings, led_count=8)
+    prog_local_only = program_for_agent_snapshot(snap.aggregate.mode, single_local, settings=settings, led_count=8)
+    assert prog_both != prog_local_only
+    assert 'roll' in prog_both
