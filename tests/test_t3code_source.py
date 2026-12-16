@@ -897,7 +897,7 @@ def test_t3_grok_acp_failed_prompt_distinguishes_interrupt_from_error(source):
         "grok", AgentMode.BLOCKED_ERROR, "turn.aborted",
     )
     assert (rows["grok-error-plain"].provider, rows["grok-error-plain"].mode, rows["grok-error-plain"].event_name) == (
-        "grok", AgentMode.BLOCKED_ERROR, "turn.aborted",
+        "grok", AgentMode.IDLE_READY, "turn.interrupted",
     )
 
 
@@ -1603,3 +1603,327 @@ def test_t3_canon_and_native_aborted_turns_map_to_idle_while_failed_stays_error(
 
     for tid in ("c-failed", "codex-fail", "claude-fail"):
         assert rows[tid].mode == AgentMode.BLOCKED_ERROR, tid
+
+
+def test_t3_restart_replay_suppresses_pre_startup_errors_locally_and_on_relay(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    home = tmp_path / "t3-restart"
+    state = ProgramState(publisher="test-sidepulse")
+    log_root = home / "userdata" / "logs" / "provider"
+    log_root.mkdir(parents=True)
+    (home / "userdata" / "environment-id").write_text("env-restart\n")
+    now = time.time()
+
+    # Pre-existing logs written before T3CodeSource starts (simulating service restart replay).
+    add(log_root / "events.pre-provider.log", [
+        acp_request_line(now - 1220, "session/prompt", "started", provider="antigravity", thread="pre-provider"),
+        acp_request_line(now - 1200, "session/prompt", "failed", provider="antigravity", thread="pre-provider", errorTag="ProviderError"),
+    ])
+    add(log_root / "events.pre-untagged.log", [
+        acp_request_line(now - 1220, "session/prompt", "started", provider="antigravity", thread="pre-untagged"),
+        acp_request_line(now - 1200, "session/prompt", "failed", provider="antigravity", thread="pre-untagged"),
+    ])
+    add(log_root / "events.pre-canon.log", [
+        line(now - 1220, "turn.started", thread="pre-canon"),
+        line(now - 1200, "turn.aborted", {"state": "failed"}, thread="pre-canon"),
+    ])
+    add(log_root / "events.pre-recent-err.log", [
+        acp_request_line(now - 10, "session/prompt", "started", provider="antigravity", thread="pre-recent-err"),
+        acp_request_line(now - 5, "session/prompt", "failed", provider="antigravity", thread="pre-recent-err", errorTag="ProviderError"),
+    ])
+    add(log_root / "events.pre-v2-fail.log", [
+        acp_request_line(now - 1220, "session/prompt", "started", provider="antigravity", thread="pre-v2-fail"),
+        acp_request_line(now - 1200, "session/prompt", "succeeded", provider="antigravity", thread="pre-v2-fail"),
+    ])
+    add(log_root / "events.pre-working.log", [
+        acp_request_line(now - 30, "session/prompt", "started", provider="antigravity", thread="pre-working"),
+    ])
+
+    with closing(sqlite3.connect(home / "userdata" / "statev2.sqlite")) as db:
+        with db:
+            db.execute("""CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+            )""")
+            db.execute("""CREATE TABLE orchestration_v2_projection_provider_turns (
+                provider_turn_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider_thread_id TEXT,
+                run_attempt_id TEXT,
+                ordinal INTEGER,
+                status TEXT,
+                started_at TEXT,
+                completed_at TEXT
+            )""")
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?)",
+                ("pt-pre-v2", "pre-v2-fail", "antigravity", iso_at(now - 1220),
+                 json.dumps({"nativeThreadRef": {"nativeId": "conv-pre-v2"}})),
+            )
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("turn-pre-v2", "pre-v2-fail", "pt-pre-v2", None, 1, "failed",
+                 iso_at(now - 1220), iso_at(now - 1200)),
+            )
+
+    t3 = T3CodeSource(state.submit, env={"T3CODE_HOME": str(home)})
+    t3.poll(now=now)
+
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert not any(row.mode == AgentMode.BLOCKED_ERROR for row in rows.values())
+    assert rows["pre-working"].mode == AgentMode.WORKING
+    relayed_states = [
+        bridge_update(update)["status"]["state"]
+        for _, update in state.pending_events("bridge")
+    ]
+    assert "error" not in relayed_states
+
+    # Even a 20-minute-old error arriving in a newly seen log inode stays suppressed.
+    add(log_root / "events.post-old-err.log", [
+        acp_request_line(now - 1220, "session/prompt", "started", provider="antigravity", thread="post-old-err"),
+        acp_request_line(now - 1200, "session/prompt", "failed", provider="antigravity", thread="post-old-err", errorTag="ProviderError"),
+    ])
+    t3.poll(now=now)
+    assert not any(row.mode == AgentMode.BLOCKED_ERROR for row in state.statuses())
+
+    # A brand-new error occurring after startup still reports BLOCKED_ERROR.
+    add(log_root / "events.live-err.log", [
+        acp_request_line(now + 2, "session/prompt", "started", provider="antigravity", thread="live-err"),
+        acp_request_line(now + 5, "session/prompt", "failed", provider="antigravity", thread="live-err", errorTag="ProviderError"),
+    ])
+    t3.poll(now=now + 6)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert rows["live-err"].mode == AgentMode.BLOCKED_ERROR
+
+
+def test_t3_archived_deleted_and_settled_threads_suppress_replay_and_clear_live_errors(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    home = tmp_path / "t3-closed"
+    state = ProgramState(publisher="test-sidepulse")
+    log_root = home / "userdata" / "logs" / "provider"
+    log_root.mkdir(parents=True)
+    (home / "userdata" / "environment-id").write_text("env-closed\n")
+    now = time.time()
+
+    add(log_root / "events.archived-provider.log", [
+        acp_request_line(now - 15, "session/prompt", "started", provider="antigravity", thread="th-archived-provider"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="th-archived-provider", errorTag="ProviderError"),
+    ])
+    add(log_root / "events.archived-untagged.log", [
+        acp_request_line(now - 15, "session/prompt", "started", provider="antigravity", thread="th-archived-untagged"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="th-archived-untagged"),
+    ])
+    add(log_root / "events.deleted-canon.log", [
+        line(now - 15, "turn.started", thread="th-deleted-canon"),
+        line(now - 10, "turn.aborted", {"state": "failed"}, thread="th-deleted-canon"),
+    ])
+    add(log_root / "events.settled-err.log", [
+        acp_request_line(now - 15, "session/prompt", "started", provider="antigravity", thread="th-settled-err"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="th-settled-err", errorTag="ProviderError"),
+    ])
+    add(log_root / "events.legacy-settled.log", [
+        acp_request_line(now - 15, "session/prompt", "started", provider="antigravity", thread="th-legacy-settled"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="th-legacy-settled", errorTag="ProviderError"),
+    ])
+    add(log_root / "events.unsettled-live.log", [
+        acp_request_line(now - 15, "session/prompt", "started", provider="antigravity", thread="th-unsettled-live"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="th-unsettled-live", errorTag="ProviderError"),
+    ])
+
+    with closing(sqlite3.connect(home / "userdata" / "statev2.sqlite")) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        with db:
+            db.execute("""CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT,
+                archived_at TEXT,
+                deleted_at TEXT,
+                payload_json TEXT
+            )""")
+            db.executemany(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("th-archived-provider", "Archived Provider", iso_at(now - 5), None,
+                     json.dumps({"archivedAt": iso_at(now - 5)})),
+                    ("th-archived-untagged", "Archived Untagged", iso_at(now - 5), None,
+                     json.dumps({"archivedAt": iso_at(now - 5)})),
+                    ("th-deleted-canon", "Deleted Canon", None, iso_at(now - 5),
+                     json.dumps({"deletedAt": iso_at(now - 5)})),
+                    ("th-settled-err", "Settled Error", None, None,
+                     json.dumps({"settledOverride": "settled", "settledAt": iso_at(now - 5)})),
+                    ("th-unsettled-live", "Unsettled Live", None, None,
+                     json.dumps({"settledAt": iso_at(now - 25), "unsettledAt": iso_at(now - 15)})),
+                ],
+            )
+    with closing(sqlite3.connect(home / "userdata" / "state.sqlite")) as db:
+        with db:
+            db.execute("""CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT,
+                archived_at TEXT,
+                deleted_at TEXT,
+                settled_override TEXT,
+                settled_at TEXT,
+                unsettled_at TEXT
+            )""")
+            db.execute(
+                "INSERT INTO projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("th-legacy-settled", "Legacy Settled", None, None, "settled", iso_at(now - 5), None),
+            )
+
+    # Set started_at before the events so only closed-thread suppression blocks archived/deleted/settled.
+    t3 = T3CodeSource(state.submit, env={"T3CODE_HOME": str(home)}, started_at=now - 20)
+    t3.poll(now=now)
+
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert set(rows) == {"th-unsettled-live"}
+    assert rows["th-unsettled-live"].mode == AgentMode.BLOCKED_ERROR
+
+    # Live errors appearing after startup clear immediately if the thread is later archived or settled.
+    add(log_root / "events.live-archive.log", [
+        acp_request_line(now + 1, "session/prompt", "started", provider="antigravity", thread="th-live-archive"),
+        acp_request_line(now + 2, "session/prompt", "failed", provider="antigravity", thread="th-live-archive", errorTag="ProviderError"),
+    ])
+    add(log_root / "events.live-settle.log", [
+        acp_request_line(now + 1, "session/prompt", "started", provider="antigravity", thread="th-live-settle"),
+        acp_request_line(now + 2, "session/prompt", "failed", provider="antigravity", thread="th-live-settle", errorTag="ProviderError"),
+    ])
+    t3.poll(now=now + 3)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert rows["th-live-archive"].mode == AgentMode.BLOCKED_ERROR
+    assert rows["th-live-settle"].mode == AgentMode.BLOCKED_ERROR
+
+    with closing(sqlite3.connect(home / "userdata" / "statev2.sqlite")) as db:
+        with db:
+            db.executemany(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("th-live-archive", "Live Archive", iso_at(now + 4), None,
+                     json.dumps({"archivedAt": iso_at(now + 4)})),
+                    ("th-live-settle", "Live Settle", None, None,
+                     json.dumps({"settledOverride": "settled", "settledAt": iso_at(now + 4)})),
+                ],
+            )
+    t3.poll(now=now + 5)
+
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert "th-live-archive" not in rows
+    assert "th-live-settle" not in rows
+    closed_events = [
+        (update["context"]["t3_link"].rsplit("/", 1)[-1], update["status"]["state"], update["context"]["event_name"])
+        for _, update in state.pending_events("bridge")
+        if update["status"]["state"] == "clear"
+    ]
+    assert ("th-live-archive", "clear", "SessionClosed") in closed_events
+    assert ("th-live-settle", "clear", "SessionClosed") in closed_events
+
+
+def test_t3_untagged_acp_abort_maps_to_idle_while_real_provider_rate_limit_and_connection_errors_stay_error(source):
+    import sqlite3
+    from contextlib import closing
+
+    t3, _, state = source
+    now = time.time()
+
+    # User- or system-aborted turns without explicit abort/cancel tags -> IDLE_READY / turn.interrupted.
+    add(t3.root / "events.aborts.log", [
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="untagged-abort"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="untagged-abort"),
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="untagged-reason0"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="untagged-reason0", reasonCount=0),
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="empty-error-tag"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="empty-error-tag", errorTag="Empty"),
+        acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread="v2-interrupt-item"),
+        acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread="v2-interrupt-item"),
+    ])
+
+    # Real provider, rate-limit, and connection errors stay BLOCKED_ERROR / turn.aborted.
+    real_error_cases = [
+        ("err-provider", {"errorTag": "ProviderError"}),
+        ("err-acp-req", {"errorTag": "AcpRequestError"}),
+        ("err-acp-exit", {"errorTag": "AcpProcessExitedError"}),
+        ("err-acp-spawn", {"errorTag": "AcpSpawnError"}),
+        ("err-rate-limit", {"errorTag": "RateLimitError"}),
+        ("err-usage-limit", {"errorTag": "UsageLimitError"}),
+        ("err-code-32003", {"errorCode": -32003}),
+        ("err-acp-transport", {"errorTag": "AcpTransportError"}),
+        ("err-acp-eof", {"errorTag": "AcpInputStreamEndedError"}),
+        ("err-conn-aborted", {"errorTag": "ConnectionAborted"}),
+        ("err-conn-error", {"errorTag": "ConnectionError"}),
+        ("err-timeout", {"errorTag": "TimeoutError"}),
+    ]
+    real_err_log = t3.root / "events.real-errors.log"
+    for thread, extra in real_error_cases:
+        add(real_err_log, [
+            acp_request_line(now - 20, "session/prompt", "started", provider="antigravity", thread=thread),
+            acp_request_line(now - 10, "session/prompt", "failed", provider="antigravity", thread=thread, **extra),
+        ])
+
+    with closing(sqlite3.connect(t3.userdata / "statev2.sqlite")) as db:
+        with db:
+            db.execute("""CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+            )""")
+            db.execute("""CREATE TABLE orchestration_v2_projection_provider_turns (
+                provider_turn_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider_thread_id TEXT,
+                run_attempt_id TEXT,
+                ordinal INTEGER,
+                status TEXT,
+                started_at TEXT,
+                completed_at TEXT
+            )""")
+            db.execute("""CREATE TABLE orchestration_v2_projection_run_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                run_id TEXT,
+                status TEXT
+            )""")
+            db.execute("""CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                run_id TEXT,
+                provider_turn_id TEXT,
+                type TEXT,
+                status TEXT
+            )""")
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?)",
+                ("pt-int-item", "v2-interrupt-item", "antigravity", iso_at(now - 20),
+                 json.dumps({"nativeThreadRef": {"nativeId": "conv-int-item"}})),
+            )
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?, ?, ?, ?)",
+                ("att-int-item", "v2-interrupt-item", "run-int-item", "failed"),
+            )
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("turn-int-item", "v2-interrupt-item", "pt-int-item", "att-int-item", 1, "failed",
+                 iso_at(now - 20), iso_at(now - 10)),
+            )
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?, ?)",
+                ("ti-int-item", "v2-interrupt-item", "run-int-item", "turn-int-item",
+                 "run_interrupt_result", "interrupted"),
+            )
+
+    t3.poll(now=now)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+
+    for tid in ("untagged-abort", "untagged-reason0", "empty-error-tag", "v2-interrupt-item"):
+        assert (rows[tid].mode, rows[tid].event_name) == (AgentMode.IDLE_READY, "turn.interrupted"), tid
+
+    for tid, _ in real_error_cases:
+        assert (rows[tid].mode, rows[tid].event_name) == (AgentMode.BLOCKED_ERROR, "turn.aborted"), tid
