@@ -90,7 +90,11 @@ from sidepulse.collector import MonitorSnapshot, SourceSpec  # noqa: E402
 from sidepulse.models import AgentMode, AgentStatus, AggregateStatus  # noqa: E402
 from sidepulse.providers import HOOK_PROVIDERS  # noqa: E402
 from sidepulse.session_actions import IdeOpenTarget  # noqa: E402
-from sidepulse.settings import AgentMonitorSettings, save_settings  # noqa: E402
+from sidepulse.settings import (  # noqa: E402
+    AGENT_ANIMATION_PROFILE_PURPLE,
+    AgentMonitorSettings,
+    save_settings,
+)
 
 
 # A selector literal: camelCase identifier ending in a single colon.
@@ -1575,6 +1579,7 @@ class WindowBuildTests(StatusBarTestCase):
                     "Purple Attention",
                     "Purple Complete",
                     "Purple Lid Open",
+                    "Purple Lid Closed",
                     "Neon Idle",
                     "Neon Roll",
                     "Neon Attention",
@@ -2845,6 +2850,285 @@ class ModelColorsUITests(StatusBarTestCase):
                 else:
                     self.assertIn("250ms linear", expected_pro)
             self.target.model_colors_editor_preview_stop.performClick_(None)
+
+
+class Stage10ColorPickerAndPurpleUiTests(StatusBarTestCase):
+    def setUp(self):
+        self.scratch = tempfile.mkdtemp(prefix="sidepulse-stage10-ui-")
+        self.settings_path = Path(self.scratch) / "settings.json"
+        self.saved = []
+        self.target = sb.StatusBarController.alloc().init()
+        self.target.settings = AgentMonitorSettings()
+        self.target.settings_window = sb.build_settings_window(self.target)
+        for context in (
+            patch.object(
+                sb,
+                "save_settings",
+                side_effect=lambda s: (self.saved.append(s), save_settings(s, self.settings_path)),
+            ),
+            patch.object(sb, "load_settings", side_effect=lambda: sb.load_settings(self.settings_path)),
+            patch.object(sb.StatusBarController, "reload_monitor"),
+            patch.object(sb.StatusBarController, "refresh_"),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def _cleanup_color_panel(self, *wells):
+        sb.deactivate_color_wells(*wells)
+        try:
+            sb.NSColorPanel.sharedColorPanel().orderOut_(None)
+        except Exception:
+            pass
+
+    def test_animation_editor_native_color_panel_and_hex_field_picking(self):
+        from AppKit import NSColor, NSColorPanel, NSColorWell
+
+        self.target.settings = self.target.settings.with_applied_agent_animation_profile(
+            AGENT_ANIMATION_PROFILE_PURPLE
+        )
+        self.target.show_agent_animation_editor(
+            AgentMode.IDLE_READY.value,
+            edit_selected=True,
+        )
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.agent_animation_editor_window.orderOut_, None)
+        self.addCleanup(self._cleanup_color_panel, self.target.agent_animation_editor_color_well)
+
+        self.assert_controls_are_wired(self.target.agent_animation_editor_window)
+        well = self.target.agent_animation_editor_color_well
+        hex_field = self.target.agent_animation_editor_color_hex
+        popup = self.target.agent_animation_editor_color_target
+        self.assertIsInstance(well, NSColorWell)
+        self.assertEqual(sb.hex_from_nscolor(well.color()), "#5A009F")
+        self.assertEqual(str(hex_field.stringValue()), "#5A009F")
+        self.assertEqual(
+            [str(popup.itemAtIndex_(i).representedObject()) for i in range(popup.numberOfItems())],
+            ["#5A009F", "#9000FF"],
+        )
+
+        # Select the bright slot (#9000FF) and continuously drag across #5A009F onto #22CC44.
+        popup.selectItemAtIndex_(1)
+        self.target.selectAgentAnimationEditorColorTarget_(popup)
+        well.activate_(True)
+        panel = NSColorPanel.sharedColorPanel()
+        panel.setColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(0x5A / 255.0, 0.0, 0x9F / 255.0, 1.0))
+        panel.setColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(0x22 / 255.0, 0xCC / 255.0, 0x44 / 255.0, 1.0))
+        edited = sb.text_control_value(self.target.agent_animation_editor_program)
+        self.assertIn("2:#5A009F 3:#22CC44 4:#22CC44 5:#5A009F 2s ease", edited)
+        self.assertEqual(str(hex_field.stringValue()), "#22CC44")
+        self.assertIsNone(self.target.agent_animation_editor_preview.wasm_error)
+
+        # Typing a hex value in the Hex field updates well, program, and live preview.
+        hex_field.setStringValue_("11aaee")
+        self.target.applyAgentAnimationEditorHex_(hex_field)
+        self.assertEqual(str(hex_field.stringValue()), "#11AAEE")
+        self.assertEqual(sb.hex_from_nscolor(well.color()), "#11AAEE")
+        self.assertIn(
+            "3:#11AAEE 4:#11AAEE",
+            sb.text_control_value(self.target.agent_animation_editor_program),
+        )
+
+        # Invalid hex reports an error without corrupting the program.
+        hex_field.setStringValue_("not-hex")
+        self.target.applyAgentAnimationEditorHex_(hex_field)
+        self.assertIn("6-digit hex", str(self.target.agent_animation_editor_preview_status.stringValue()))
+        self.assertIn("3:#11AAEE", sb.text_control_value(self.target.agent_animation_editor_program))
+
+        # Cursor move inside program text view syncs color picker to hovered token.
+        self.target.agent_animation_editor_program.setSelectedRange_((10, 0))
+        self.target.textViewDidChangeSelection_(
+            SimpleNamespace(object=lambda: self.target.agent_animation_editor_program)
+        )
+        self.assertEqual(str(hex_field.stringValue()), "#5A009F")
+        self.assertEqual(sb.hex_from_nscolor(well.color()), "#5A009F")
+
+        # Typing hex directly in the program text view syncs popup, well, and hex field.
+        sb.set_text_control_value(self.target.agent_animation_editor_program, "off\n#CC3311 1s pulse\nrepeat")
+        self.target.textDidChange_(SimpleNamespace(object=lambda: self.target.agent_animation_editor_program))
+        self.assertEqual(sb.hex_from_nscolor(well.color()), "#CC3311")
+        self.assertEqual(str(hex_field.stringValue()), "#CC3311")
+
+        # Insert adds color into a color-less program (at cursor or end).
+        sb.set_text_control_value(self.target.agent_animation_editor_program, "off 1s")
+        self.target.textDidChange_(SimpleNamespace(object=lambda: self.target.agent_animation_editor_program))
+        self.assertFalse(popup.isEnabled())
+        hex_field.setStringValue_("#00FF00")
+        self.target.insertAgentAnimationEditorColor_(None)
+        self.assertEqual(sb.text_control_value(self.target.agent_animation_editor_program), "off 1s\n#00FF00")
+        self.assertTrue(popup.isEnabled())
+        self.assertIsNone(self.target.agent_animation_editor_preview.wasm_error)
+
+        sb.set_text_control_value(self.target.agent_animation_editor_program, "off 1s")
+        self.target.textDidChange_(SimpleNamespace(object=lambda: self.target.agent_animation_editor_program))
+        self.target.agent_animation_editor_program.setSelectedRange_((0, 0))
+        hex_field.setStringValue_("#00FF00")
+        self.target.insertAgentAnimationEditorColor_(None)
+        self.assertEqual(sb.text_control_value(self.target.agent_animation_editor_program), "#00FF00\noff 1s")
+
+        # Picked color saves cleanly in the same format as typed ones.
+        well.activate_(True)
+        panel.setColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(0.0, 0.5, 1.0, 1.0))
+        picked_hex = str(hex_field.stringValue())
+        self.assertRegex(picked_hex, r"^#[0-9A-F]{6}$")
+        self.target.save_custom_agent_animation()
+        self.assertFalse(well.isActive())
+        saved_custom = next(iter(self.saved[-1].custom_agent_animations.values()))
+        self.assertIn(picked_hex, saved_custom.program)
+
+    def test_model_colors_editor_native_color_panel_and_hex_field_picking(self):
+        from AppKit import NSColor, NSColorPanel, NSColorWell
+
+        self.target.show_model_colors_editor()
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.model_colors_editor_window.orderOut_, None)
+        self.addCleanup(
+            self._cleanup_color_panel,
+            self.target.model_colors_editor_fallback_color_well,
+            self.target.model_colors_editor_family_color_well,
+        )
+
+        self.assert_controls_are_wired(self.target.model_colors_editor_window)
+        fallback_well = self.target.model_colors_editor_fallback_color_well
+        family_well = self.target.model_colors_editor_family_color_well
+        family_select = self.target.model_colors_editor_family_select
+        swatch_select = self.target.model_colors_editor_swatch_select
+        family_hex = self.target.model_colors_editor_family_color_hex
+        self.assertIsInstance(fallback_well, NSColorWell)
+        self.assertIsInstance(family_well, NSColorWell)
+
+        # Pick fallback color via NSColorPanel without saving yet.
+        fallback_well.activate_(True)
+        panel = NSColorPanel.sharedColorPanel()
+        panel.setColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(0x12 / 255.0, 0x34 / 255.0, 0x56 / 255.0, 1.0))
+        self.assertEqual(str(self.target.model_colors_editor_fallback.stringValue()), "#123456")
+        self.assertEqual(self.saved, [])
+
+        # Typing fallback hex updates the well.
+        self.target.model_colors_editor_fallback.setStringValue_("#ABCDEF")
+        self.target.refresh_model_colors_editor_preview()
+        self.assertEqual(sb.hex_from_nscolor(fallback_well.color()), "#ABCDEF")
+
+        # Select Claude swatch 2 and pick via NSColorPanel.
+        family_select.selectItemAtIndex_(1)
+        self.target.selectModelColorsEditorFamily_(family_select)
+        swatch_select.selectItemAtIndex_(1)
+        self.target.selectModelColorsEditorSwatch_(swatch_select)
+        family_well.activate_(True)
+        panel.setColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(0x44 / 255.0, 0xAA / 255.0, 1.0, 1.0))
+        self.assertEqual(str(family_hex.stringValue()), "#44AAFF")
+        families_data = json.loads(sb.text_control_value(self.target.model_colors_editor_families))
+        self.assertEqual(families_data[1]["palette"][1], "#44AAFF")
+        self.assertEqual(self.saved, [])
+
+        # Typing hex in family hex field updates JSON & well, and + Color appends a swatch.
+        family_hex.setStringValue_("ff8800")
+        self.target.applyModelColorsFamilyHex_(family_hex)
+        self.assertEqual(sb.hex_from_nscolor(family_well.color()), "#FF8800")
+        self.target.add_model_colors_family_color()
+        families_data = json.loads(sb.text_control_value(self.target.model_colors_editor_families))
+        self.assertEqual(families_data[1]["palette"][-1], "#FF8800")
+
+        # Save persists the exact picked colors in standard ModelColorSettings format.
+        self.target.save_model_colors_editor()
+        self.assertFalse(fallback_well.isActive())
+        self.assertFalse(family_well.isActive())
+        self.assertEqual(self.saved[-1].model_colors.fallback, ("#ABCDEF",))
+        self.assertEqual(self.saved[-1].model_colors.families[1].palette[1], "#FF8800")
+        self.assertEqual(self.saved[-1].model_colors.families[1].palette[-1], "#FF8800")
+
+        # Reset Defaults restores default wells.
+        self.target.show_model_colors_editor()
+        self.target.reset_model_colors_editor_defaults()
+        self.assertEqual(sb.hex_from_nscolor(fallback_well.color()), "#00E5FF")
+
+    def test_purple_profile_previews_and_color_picker_windows_light_and_dark_layout(self):
+        from AppKit import NSAppearance
+
+        def assert_no_sibling_overlap(container):
+            frames = []
+            for view in container.subviews():
+                f = view.frame()
+                self.assertGreaterEqual(f.origin.x, 0)
+                self.assertGreaterEqual(f.origin.y, 0)
+                self.assertLessEqual(f.origin.x + f.size.width, container.frame().size.width)
+                self.assertLessEqual(f.origin.y + f.size.height, container.frame().size.height)
+                for other_view, of in frames:
+                    x_overlap = min(f.origin.x + f.size.width, of.origin.x + of.size.width) - max(f.origin.x, of.origin.x)
+                    y_overlap = min(f.origin.y + f.size.height, of.origin.y + of.size.height) - max(f.origin.y, of.origin.y)
+                    if x_overlap > 1.0 and y_overlap > 1.0:
+                        self.fail(f"Overlapping subviews in {container}: {view} ({f}) vs {other_view} ({of})")
+                frames.append((view, f))
+
+        def assert_labels_fit(container):
+            for view in walk_views(container):
+                if not isinstance(view, NSTextField) or view.isEditable() or view.frame().size.height <= 2:
+                    continue
+                if hasattr(view.cell(), "wraps") and view.cell().wraps() and view.frame().size.height > 26:
+                    needed_h = view.cell().cellSizeForBounds_(((0, 0), (view.frame().size.width, 10000))).height
+                    self.assertLessEqual(needed_h, view.frame().size.height + 1.0)
+                elif str(view.stringValue()):
+                    needed_w = view.cell().cellSize().width
+                    self.assertLessEqual(
+                        needed_w,
+                        view.frame().size.width + 1.0,
+                        f"Label {str(view.stringValue())!r} clipped: needed_w={needed_w}, width={view.frame().size.width}",
+                    )
+
+        # Apply Purple profile and check every row's preview in Settings > Animations.
+        self.target.apply_agent_animation_profile(AGENT_ANIMATION_PROFILE_PURPLE)
+        tabs = self.target.settings_fields["tabs"]
+        tabs.selectTabViewItemWithIdentifier_("animations")
+        animations_view = tabs.selectedTabViewItem().view()
+
+        expected_colors = {
+            AgentMode.IDLE_READY.value: ("#9000FF", "#5A009F"),
+            AgentMode.WORKING.value: ("#9000FF",),
+            AgentMode.WAITING_FOR_INPUT.value: ("#FF0000",),
+            AgentMode.BLOCKED_ERROR.value: ("#FF0000",),
+            AgentMode.COMPLETED.value: ("#9000FF",),
+            AgentMode.UNKNOWN.value: ("#9000FF", "#5A009F"),
+            sb.ANIMATION_STATE_LID_OPEN: ("#00FF00",),
+            sb.ANIMATION_STATE_LID_CLOSED: ("#00FF00",),
+        }
+        for state, tokens in expected_colors.items():
+            preview = self.target.settings_fields[f"agent_animation_preview_{state}"]
+            self.assertIsNone(preview.wasm_error)
+            for token in tokens:
+                self.assertIn(token, preview.current_program)
+            self.assertNotIn("#FF00FF", preview.current_program)
+        self.assertNotIn(
+            "#00E5FF",
+            self.target.settings_fields[f"agent_animation_preview_{sb.ANIMATION_STATE_LID_CLOSED}"].rendered_program,
+        )
+
+        self.target.show_agent_animation_editor(AgentMode.IDLE_READY.value, edit_selected=True)
+        self.addCleanup(self.target.stop_agent_animation_preview_timer)
+        self.addCleanup(self.target.agent_animation_editor_window.orderOut_, None)
+        self.target.show_model_colors_editor()
+        self.addCleanup(self.target.model_colors_editor_window.orderOut_, None)
+
+        anim_editor_content = self.target.agent_animation_editor_window.contentView()
+        model_editor_content = self.target.model_colors_editor_window.contentView()
+        for container in (animations_view, anim_editor_content, model_editor_content):
+            assert_no_sibling_overlap(container)
+
+        for appearance_name in (sb.NSAppearanceNameAqua, sb.NSAppearanceNameDarkAqua):
+            appearance = NSAppearance.appearanceNamed_(appearance_name)
+            self.assertIsNotNone(appearance)
+            for window, view in (
+                (self.target.settings_window, animations_view),
+                (self.target.agent_animation_editor_window, anim_editor_content),
+                (self.target.model_colors_editor_window, model_editor_content),
+            ):
+                window.setAppearance_(appearance)
+                bounds = view.bounds()
+                rep = view.bitmapImageRepForCachingDisplayInRect_(bounds)
+                self.assertIsNotNone(rep)
+                view.cacheDisplayInRect_toBitmapImageRep_(bounds, rep)
+                self.assertGreater(rep.pixelsWide(), 0)
+                self.assertGreater(rep.pixelsHigh(), 0)
+            assert_labels_fit(anim_editor_content)
+            assert_labels_fit(model_editor_content)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,9 @@ try:
         NSButton,
         NSButtonTypeSwitch,
         NSColor,
+        NSColorPanel,
+        NSColorSpace,
+        NSColorWell,
         NSDatePicker,
         NSHourMinuteDatePickerElementFlag,
         NSTextFieldAndStepperDatePickerStyle,
@@ -198,6 +201,18 @@ from .session_actions import (
     session_open_target,
 )
 from .text_utils import truncate_text
+from .color_editing import (
+    extract_program_hex_colors,
+    find_program_hex_spans,
+    hex_to_rgb,
+    insert_or_replace_program_hex_color,
+    normalize_hex_input,
+    program_color_at_index,
+    replace_fallback_hex_color,
+    replace_program_hex_spans,
+    rgb_to_hex,
+    update_families_json_palette_color,
+)
 from .model_colors import (
     DEFAULT_MODEL_BAND_LEDS,
     DEFAULT_MODEL_BLANK_LEDS,
@@ -253,6 +268,7 @@ from .settings import (
     AGENT_ANIMATION_PURPLE_ATTENTION,
     AGENT_ANIMATION_PURPLE_COMPLETE,
     AGENT_ANIMATION_PURPLE_IDLE,
+    AGENT_ANIMATION_PURPLE_LID_CLOSED,
     AGENT_ANIMATION_PURPLE_LID_OPEN,
     AGENT_ANIMATION_PURPLE_TIDE,
     AGENT_ANIMATION_SOLID_GREEN,
@@ -583,6 +599,13 @@ class StatusBarController(NSObject):
         self.agent_animation_editor_program = None
         self.agent_animation_editor_preview = None
         self.agent_animation_editor_preview_status = None
+        self.agent_animation_editor_color_target = None
+        self.agent_animation_editor_color_well = None
+        self.agent_animation_editor_color_hex = None
+        self.agent_animation_editor_color_insert = None
+        self.agent_animation_editor_color_spans = []
+        self.agent_animation_editor_selected_color = "#9000FF"
+        self._updating_animation_editor_program = False
         self.agent_animation_profile_editor_window = None
         self.agent_animation_profile_editor_name = None
         self.model_colors_editor_window = None
@@ -597,7 +620,14 @@ class StatusBarController(NSObject):
         self.model_colors_editor_blank_stepper = None
         self.model_colors_editor_band_help = None
         self.model_colors_editor_fallback = None
+        self.model_colors_editor_fallback_color_well = None
         self.model_colors_editor_families = None
+        self.model_colors_editor_family_select = None
+        self.model_colors_editor_swatch_select = None
+        self.model_colors_editor_family_color_well = None
+        self.model_colors_editor_family_color_hex = None
+        self.model_colors_editor_family_add_color = None
+        self._updating_model_colors_editor_controls = False
         self.model_colors_editor_preview = None
         self.model_colors_editor_status = None
         self.model_colors_editor_preview_primary = None
@@ -1225,9 +1255,43 @@ class StatusBarController(NSObject):
 
     @objc.IBAction
     def cancelAgentAnimationCustom_(self, _sender):
+        deactivate_color_wells(getattr(self, "agent_animation_editor_color_well", None))
         if self.agent_animation_editor_window is not None:
             self.agent_animation_editor_window.orderOut_(None)
         self.refresh_settings_window()
+
+    @objc.IBAction
+    def selectAgentAnimationEditorColorTarget_(self, _sender):
+        self.select_agent_animation_editor_color_target()
+
+    @objc.IBAction
+    def pickAgentAnimationEditorColor_(self, sender):
+        hex_color = hex_from_nscolor(sender.color())
+        if hex_color is not None:
+            self.apply_agent_animation_editor_color(
+                hex_color,
+                update_well=False,
+                update_hex=True,
+            )
+
+    @objc.IBAction
+    def applyAgentAnimationEditorHex_(self, sender):
+        hex_color = normalize_hex_input(text_control_value(sender))
+        if hex_color is None:
+            status = getattr(self, "agent_animation_editor_preview_status", None)
+            if status is not None:
+                status.setStringValue_("Enter a 6-digit hex color like #9000FF.")
+                status.setTextColor_(NSColor.systemRedColor())
+            return
+        self.apply_agent_animation_editor_color(
+            hex_color,
+            update_well=True,
+            update_hex=True,
+        )
+
+    @objc.IBAction
+    def insertAgentAnimationEditorColor_(self, _sender):
+        self.insert_agent_animation_editor_color()
 
     @objc.IBAction
     def saveAgentListTiming_(self, _sender):
@@ -1362,6 +1426,10 @@ class StatusBarController(NSObject):
 
     @objc.IBAction
     def cancelModelColorsEditor_(self, _sender):
+        deactivate_color_wells(
+            getattr(self, "model_colors_editor_fallback_color_well", None),
+            getattr(self, "model_colors_editor_family_color_well", None),
+        )
         if (
             getattr(self, "model_preview_active", False)
             and getattr(self, "model_preview_source", "") == "editor"
@@ -1371,9 +1439,73 @@ class StatusBarController(NSObject):
             self.model_colors_editor_window.orderOut_(None)
         self.refresh_settings_window()
 
+    @objc.IBAction
+    def pickModelColorsFallbackColor_(self, sender):
+        hex_color = hex_from_nscolor(sender.color())
+        if hex_color is None:
+            return
+        updated = replace_fallback_hex_color(
+            text_control_value(self.model_colors_editor_fallback),
+            hex_color,
+            index=0,
+        )
+        set_field_value(self.model_colors_editor_fallback, updated)
+        self.refresh_model_colors_editor_preview()
+
+    @objc.IBAction
+    def selectModelColorsEditorFamily_(self, _sender):
+        self._sync_model_colors_editor_color_controls(reset_swatch=True)
+
+    @objc.IBAction
+    def selectModelColorsEditorSwatch_(self, _sender):
+        self._sync_model_colors_editor_color_controls()
+
+    @objc.IBAction
+    def pickModelColorsFamilyColor_(self, sender):
+        hex_color = hex_from_nscolor(sender.color())
+        if hex_color is not None:
+            self._apply_model_colors_family_color(
+                hex_color,
+                update_well=False,
+                update_hex=True,
+            )
+
+    @objc.IBAction
+    def applyModelColorsFamilyHex_(self, sender):
+        hex_color = normalize_hex_input(text_control_value(sender))
+        if hex_color is None:
+            if self.model_colors_editor_status is not None:
+                self.model_colors_editor_status.setStringValue_(
+                    "Enter a 6-digit hex color like #3186FF."
+                )
+                self.model_colors_editor_status.setTextColor_(NSColor.systemRedColor())
+            return
+        self._apply_model_colors_family_color(
+            hex_color,
+            update_well=True,
+            update_hex=True,
+        )
+
+    @objc.IBAction
+    def addModelColorsFamilyColor_(self, _sender):
+        self.add_model_colors_family_color()
+
     def windowShouldClose_(self, window):
-        if window in (self.settings_window, getattr(self, "model_colors_editor_window", None)):
+        if window in (
+            self.settings_window,
+            getattr(self, "model_colors_editor_window", None),
+            getattr(self, "agent_animation_editor_window", None),
+        ):
             window.makeFirstResponder_(None)
+        if window is getattr(self, "agent_animation_editor_window", None):
+            deactivate_color_wells(
+                getattr(self, "agent_animation_editor_color_well", None),
+            )
+        elif window is getattr(self, "model_colors_editor_window", None):
+            deactivate_color_wells(
+                getattr(self, "model_colors_editor_fallback_color_well", None),
+                getattr(self, "model_colors_editor_family_color_well", None),
+            )
         if getattr(self, "model_preview_active", False):
             if window is self.settings_window:
                 self.stop_model_colors_preview(reason="closed", notify_daemon=True)
@@ -1386,6 +1518,15 @@ class StatusBarController(NSObject):
 
     def windowWillClose_(self, notification):
         window = notification.object() if hasattr(notification, "object") else notification
+        if window is getattr(self, "agent_animation_editor_window", None):
+            deactivate_color_wells(
+                getattr(self, "agent_animation_editor_color_well", None),
+            )
+        elif window is getattr(self, "model_colors_editor_window", None):
+            deactivate_color_wells(
+                getattr(self, "model_colors_editor_fallback_color_well", None),
+                getattr(self, "model_colors_editor_family_color_well", None),
+            )
         if getattr(self, "model_preview_active", False):
             if window is self.settings_window:
                 self.stop_model_colors_preview(reason="closed", notify_daemon=True)
@@ -3038,18 +3179,204 @@ class StatusBarController(NSObject):
                 name = f"{agent_animation_label(self.settings, animation_id)} Copy"
         self.agent_animation_editor_window.setTitle_(title)
         set_field_value(self.agent_animation_editor_name, name)
-        set_text_control_value(self.agent_animation_editor_program, program)
+        self._updating_animation_editor_program = True
+        try:
+            set_text_control_value(self.agent_animation_editor_program, program)
+        finally:
+            self._updating_animation_editor_program = False
+        self.agent_animation_editor_color_spans = []
+        configure_shared_color_panel()
+        self.sync_agent_animation_editor_color_controls()
         self.refresh_agent_animation_editor_preview()
         self.agent_animation_editor_window.makeKeyAndOrderFront_(None)
         self.start_agent_animation_preview_timer()
         NSApp.activateIgnoringOtherApps_(True)
 
+    def _control_is_first_responder(self, control) -> bool:
+        if control is None or not hasattr(control, "currentEditor"):
+            return False
+        try:
+            return control.currentEditor() is not None
+        except Exception:
+            return False
+
+    def sync_agent_animation_editor_color_controls(
+        self,
+        preferred_color: str | None = None,
+    ) -> None:
+        program = text_control_value(self.agent_animation_editor_program)
+        entries = extract_program_hex_colors(program)
+        popup = getattr(self, "agent_animation_editor_color_target", None)
+        well = getattr(self, "agent_animation_editor_color_well", None)
+        hex_field = getattr(self, "agent_animation_editor_color_hex", None)
+
+        requested = normalize_hex_input(preferred_color)
+        if requested is None and popup is not None and popup.selectedItem() is not None:
+            requested = normalize_hex_input(popup.selectedItem().representedObject())
+
+        if entries:
+            if popup is not None:
+                popup.removeAllItems()
+                popup.setEnabled_(True)
+                chosen_index = 0
+                for index, (color, count) in enumerate(entries):
+                    label = f"{color} ({count}x)" if count > 1 else color
+                    popup.addItemWithTitle_(label)
+                    popup.lastItem().setRepresentedObject_(color)
+                    if requested is not None and color == requested:
+                        chosen_index = index
+                popup.selectItemAtIndex_(chosen_index)
+                selected_color = entries[chosen_index][0]
+            else:
+                selected_color = requested if requested in dict(entries) else entries[0][0]
+            self.agent_animation_editor_color_spans = [
+                (start, end)
+                for start, end, color in find_program_hex_spans(program)
+                if color == selected_color
+            ]
+            self.agent_animation_editor_selected_color = selected_color
+        else:
+            if popup is not None:
+                popup.removeAllItems()
+                popup.addItemWithTitle_("No colors in program")
+                popup.lastItem().setRepresentedObject_(None)
+                popup.selectItemAtIndex_(0)
+                popup.setEnabled_(False)
+            self.agent_animation_editor_color_spans = []
+            selected_color = (
+                normalize_hex_input(getattr(self, "agent_animation_editor_selected_color", None))
+                or "#9000FF"
+            )
+            self.agent_animation_editor_selected_color = selected_color
+
+        _update_color_well_if_needed(well, selected_color)
+        if not self._control_is_first_responder(hex_field):
+            set_field_value(hex_field, selected_color)
+
+    def select_agent_animation_editor_color_target(self) -> None:
+        popup = getattr(self, "agent_animation_editor_color_target", None)
+        if popup is None or popup.selectedItem() is None:
+            return
+        selected_color = normalize_hex_input(popup.selectedItem().representedObject())
+        if selected_color is None:
+            return
+        program = text_control_value(self.agent_animation_editor_program)
+        self.agent_animation_editor_color_spans = [
+            (start, end)
+            for start, end, color in find_program_hex_spans(program)
+            if color == selected_color
+        ]
+        self.agent_animation_editor_selected_color = selected_color
+        _update_color_well_if_needed(
+            getattr(self, "agent_animation_editor_color_well", None),
+            selected_color,
+        )
+        set_field_value(
+            getattr(self, "agent_animation_editor_color_hex", None),
+            selected_color,
+        )
+
+    def apply_agent_animation_editor_color(
+        self,
+        hex_color: str,
+        *,
+        update_well: bool = True,
+        update_hex: bool = True,
+    ) -> None:
+        normalized = normalize_hex_input(hex_color)
+        if normalized is None:
+            return
+        self.agent_animation_editor_selected_color = normalized
+        if update_well:
+            _update_color_well_if_needed(
+                getattr(self, "agent_animation_editor_color_well", None),
+                normalized,
+            )
+        if update_hex:
+            set_field_value(
+                getattr(self, "agent_animation_editor_color_hex", None),
+                normalized,
+            )
+
+        spans = list(getattr(self, "agent_animation_editor_color_spans", ()) or ())
+        if spans:
+            program = text_control_value(self.agent_animation_editor_program)
+            try:
+                updated = replace_program_hex_spans(program, spans, normalized)
+            except ValueError:
+                self.sync_agent_animation_editor_color_controls()
+                updated = None
+            if updated is not None:
+                self._updating_animation_editor_program = True
+                try:
+                    set_text_control_value(self.agent_animation_editor_program, updated)
+                finally:
+                    self._updating_animation_editor_program = False
+                popup = getattr(self, "agent_animation_editor_color_target", None)
+                if popup is not None and popup.selectedItem() is not None:
+                    count = len(spans)
+                    popup.selectedItem().setTitle_(
+                        f"{normalized} ({count}x)" if count > 1 else normalized
+                    )
+                    popup.selectedItem().setRepresentedObject_(normalized)
+        self.refresh_agent_animation_editor_preview()
+
+    def insert_agent_animation_editor_color(self) -> None:
+        hex_field = getattr(self, "agent_animation_editor_color_hex", None)
+        well = getattr(self, "agent_animation_editor_color_well", None)
+        color = (
+            normalize_hex_input(text_control_value(hex_field))
+            or (hex_from_nscolor(well.color()) if well is not None else None)
+            or normalize_hex_input(getattr(self, "agent_animation_editor_selected_color", None))
+            or "#9000FF"
+        )
+        text_view = self.agent_animation_editor_program
+        program = text_control_value(text_view)
+        selection = None
+        if text_view is not None and hasattr(text_view, "selectedRange"):
+            sel = text_view.selectedRange()
+            selection = (int(sel.location), int(sel.length))
+        updated, (tok_start, tok_len) = insert_or_replace_program_hex_color(
+            program,
+            color,
+            selection,
+        )
+        self._updating_animation_editor_program = True
+        try:
+            set_text_control_value(text_view, updated)
+            if text_view is not None and hasattr(text_view, "setSelectedRange_"):
+                text_view.setSelectedRange_((tok_start, tok_len))
+        finally:
+            self._updating_animation_editor_program = False
+        self.sync_agent_animation_editor_color_controls(preferred_color=color)
+        self.refresh_agent_animation_editor_preview()
+
     def textDidChange_(self, notification) -> None:
         sender = notification.object()
         if sender is self.agent_animation_editor_program:
+            if getattr(self, "_updating_animation_editor_program", False):
+                return
+            self.agent_animation_editor_color_spans = []
+            self.sync_agent_animation_editor_color_controls()
             self.refresh_agent_animation_editor_preview()
         elif sender is getattr(self, "model_colors_editor_families", None):
             self.refresh_model_colors_editor_preview()
+
+    def textViewDidChangeSelection_(self, notification) -> None:
+        text_view = notification.object()
+        if text_view is not self.agent_animation_editor_program:
+            return
+        if getattr(self, "_updating_animation_editor_program", False):
+            return
+        if not hasattr(text_view, "selectedRange"):
+            return
+        sel = text_view.selectedRange()
+        color = program_color_at_index(
+            text_control_value(text_view),
+            int(sel.location),
+        )
+        if color is not None and color != getattr(self, "agent_animation_editor_selected_color", None):
+            self.sync_agent_animation_editor_color_controls(preferred_color=color)
 
     def controlTextDidChange_(self, notification) -> None:
         sender = notification.object()
@@ -3060,6 +3387,22 @@ class StatusBarController(NSObject):
             getattr(self, "model_colors_editor_fallback", None),
         ):
             self.refresh_model_colors_editor_preview()
+        elif sender is getattr(self, "agent_animation_editor_color_hex", None):
+            hex_color = normalize_hex_input(text_control_value(sender))
+            if hex_color is not None:
+                self.apply_agent_animation_editor_color(
+                    hex_color,
+                    update_well=True,
+                    update_hex=False,
+                )
+        elif sender is getattr(self, "model_colors_editor_family_color_hex", None):
+            hex_color = normalize_hex_input(text_control_value(sender))
+            if hex_color is not None:
+                self._apply_model_colors_family_color(
+                    hex_color,
+                    update_well=True,
+                    update_hex=False,
+                )
 
     def set_model_colors_enabled(self, enabled: bool) -> None:
         try:
@@ -3585,6 +3928,10 @@ class StatusBarController(NSObject):
                 indent=2,
             ),
         )
+        if getattr(self, "model_colors_editor_family_select", None) is not None:
+            self.model_colors_editor_family_select.removeAllItems()
+        if getattr(self, "model_colors_editor_swatch_select", None) is not None:
+            self.model_colors_editor_swatch_select.removeAllItems()
         refresh_model_preview_popups(
             getattr(self, "model_colors_editor_preview_primary", None),
             getattr(self, "model_colors_editor_preview_secondary", None),
@@ -3596,10 +3943,229 @@ class StatusBarController(NSObject):
     def show_model_colors_editor(self) -> None:
         if self.model_colors_editor_window is None:
             self.model_colors_editor_window = build_model_colors_editor_window(self)
+        configure_shared_color_panel()
         self._populate_model_colors_editor(self.settings.model_colors)
         self.model_colors_editor_window.makeKeyAndOrderFront_(None)
         self.start_agent_animation_preview_timer()
         NSApp.activateIgnoringOtherApps_(True)
+
+    def _extract_families_for_picker(
+        self,
+        parsed: ModelColorSettings | None,
+    ) -> list[tuple[int, ModelColorFamily]]:
+        if parsed is not None:
+            return list(enumerate(parsed.families))
+        families_field = getattr(self, "model_colors_editor_families", None)
+        if families_field is None:
+            return []
+        try:
+            raw_families = json.loads(text_control_value(families_field) or "[]")
+        except Exception:
+            return []
+        if not isinstance(raw_families, list):
+            return []
+        entries: list[tuple[int, ModelColorFamily]] = []
+        for json_idx, entry in enumerate(raw_families):
+            family = ModelColorFamily.from_dict(entry, fallback_id=f"family-{json_idx + 1}")
+            if family is not None:
+                entries.append((json_idx, family))
+        return entries
+
+    def _selected_model_family_and_swatch_indices(self) -> tuple[int, int]:
+        family_select = getattr(self, "model_colors_editor_family_select", None)
+        swatch_select = getattr(self, "model_colors_editor_swatch_select", None)
+        family_idx = 0
+        if family_select is not None and family_select.selectedItem() is not None:
+            payload = family_select.selectedItem().representedObject()
+            if isinstance(payload, dict) and isinstance(payload.get("index"), int):
+                family_idx = int(payload["index"])
+            else:
+                family_idx = max(0, int(family_select.indexOfSelectedItem()))
+        swatch_idx = 0
+        if swatch_select is not None and swatch_select.selectedItem() is not None:
+            raw_swatch = swatch_select.selectedItem().representedObject()
+            if isinstance(raw_swatch, int):
+                swatch_idx = raw_swatch
+            else:
+                swatch_idx = max(0, int(swatch_select.indexOfSelectedItem()))
+        return family_idx, swatch_idx
+
+    def _sync_model_colors_editor_color_controls(
+        self,
+        parsed: ModelColorSettings | None = None,
+        *,
+        reset_swatch: bool = False,
+        select_last_swatch: bool = False,
+    ) -> None:
+        if getattr(self, "_updating_model_colors_editor_controls", False):
+            return
+        self._updating_model_colors_editor_controls = True
+        try:
+            fallback_field = getattr(self, "model_colors_editor_fallback", None)
+            fallback_well = getattr(self, "model_colors_editor_fallback_color_well", None)
+            fallback_tokens = [
+                part
+                for part in re.split(r"[\s,]+", text_control_value(fallback_field).strip())
+                if part
+            ]
+            fallback_hex = next(
+                (
+                    normalize_hex_input(token)
+                    for token in fallback_tokens
+                    if normalize_hex_input(token) is not None
+                ),
+                None,
+            )
+            if fallback_hex is None and parsed is not None and parsed.fallback:
+                fallback_hex = parsed.fallback[0]
+            _update_color_well_if_needed(fallback_well, fallback_hex)
+
+            family_select = getattr(self, "model_colors_editor_family_select", None)
+            swatch_select = getattr(self, "model_colors_editor_swatch_select", None)
+            family_well = getattr(self, "model_colors_editor_family_color_well", None)
+            family_hex = getattr(self, "model_colors_editor_family_color_hex", None)
+            add_button = getattr(self, "model_colors_editor_family_add_color", None)
+            if (
+                family_select is None
+                or swatch_select is None
+                or family_well is None
+                or family_hex is None
+                or add_button is None
+            ):
+                return
+
+            families = self._extract_families_for_picker(parsed)
+            if not families:
+                family_select.removeAllItems()
+                family_select.addItemWithTitle_("No families")
+                family_select.setEnabled_(False)
+                swatch_select.removeAllItems()
+                swatch_select.addItemWithTitle_("No colors")
+                swatch_select.setEnabled_(False)
+                family_well.setEnabled_(False)
+                family_hex.setEnabled_(False)
+                add_button.setEnabled_(False)
+                return
+
+            for control in (family_select, swatch_select, family_well, family_hex, add_button):
+                control.setEnabled_(True)
+
+            prev_item = family_select.selectedItem() if family_select.numberOfItems() > 0 else None
+            prev_payload = prev_item.representedObject() if prev_item is not None else None
+            prev_family_id = (
+                prev_payload.get("family_id") if isinstance(prev_payload, dict) else None
+            )
+            prev_pos = (
+                max(0, int(family_select.indexOfSelectedItem()))
+                if family_select.numberOfItems() > 0
+                else 0
+            )
+            chosen_pos = min(prev_pos, len(families) - 1)
+            if prev_family_id is not None:
+                for pos, (_, family) in enumerate(families):
+                    if family.family_id == prev_family_id:
+                        chosen_pos = pos
+                        break
+
+            family_select.removeAllItems()
+            for json_idx, family in families:
+                family_select.addItemWithTitle_(family.name)
+                family_select.lastItem().setRepresentedObject_(
+                    {"index": json_idx, "family_id": family.family_id}
+                )
+            family_select.selectItemAtIndex_(chosen_pos)
+
+            _, chosen_family = families[chosen_pos]
+            palette = chosen_family.palette
+            if select_last_swatch:
+                swatch_idx = len(palette) - 1
+            elif reset_swatch or swatch_select.numberOfItems() == 0:
+                swatch_idx = 0
+            else:
+                prev_swatch = max(0, int(swatch_select.indexOfSelectedItem()))
+                swatch_idx = min(prev_swatch, len(palette) - 1)
+
+            swatch_select.removeAllItems()
+            for idx, color in enumerate(palette):
+                swatch_select.addItemWithTitle_(f"Color {idx + 1} ({color})")
+                swatch_select.lastItem().setRepresentedObject_(idx)
+            swatch_select.selectItemAtIndex_(swatch_idx)
+
+            selected_hex = palette[swatch_idx]
+            _update_color_well_if_needed(family_well, selected_hex)
+            if not self._control_is_first_responder(family_hex):
+                set_field_value(family_hex, selected_hex)
+        finally:
+            self._updating_model_colors_editor_controls = False
+
+    def _apply_model_colors_family_color(
+        self,
+        hex_color: str,
+        *,
+        update_well: bool = True,
+        update_hex: bool = True,
+    ) -> None:
+        normalized = normalize_hex_input(hex_color)
+        if normalized is None:
+            return
+        family_idx, swatch_idx = self._selected_model_family_and_swatch_indices()
+        families_field = getattr(self, "model_colors_editor_families", None)
+        if families_field is None:
+            return
+        try:
+            updated_json = update_families_json_palette_color(
+                text_control_value(families_field),
+                family_idx,
+                swatch_idx,
+                normalized,
+            )
+        except Exception as exc:
+            if self.model_colors_editor_status is not None:
+                self.model_colors_editor_status.setStringValue_(str(exc))
+                self.model_colors_editor_status.setTextColor_(NSColor.systemRedColor())
+            return
+
+        set_text_control_value(families_field, updated_json)
+        if update_well:
+            _update_color_well_if_needed(
+                getattr(self, "model_colors_editor_family_color_well", None),
+                normalized,
+            )
+        if update_hex:
+            set_field_value(
+                getattr(self, "model_colors_editor_family_color_hex", None),
+                normalized,
+            )
+        self.refresh_model_colors_editor_preview()
+
+    def add_model_colors_family_color(self) -> None:
+        family_idx, _ = self._selected_model_family_and_swatch_indices()
+        families_field = getattr(self, "model_colors_editor_families", None)
+        hex_field = getattr(self, "model_colors_editor_family_color_hex", None)
+        well = getattr(self, "model_colors_editor_family_color_well", None)
+        if families_field is None:
+            return
+        color = (
+            normalize_hex_input(text_control_value(hex_field))
+            or (hex_from_nscolor(well.color()) if well is not None else None)
+            or "#9000FF"
+        )
+        try:
+            updated_json = update_families_json_palette_color(
+                text_control_value(families_field),
+                family_idx,
+                None,
+                color,
+            )
+        except Exception as exc:
+            if self.model_colors_editor_status is not None:
+                self.model_colors_editor_status.setStringValue_(str(exc))
+                self.model_colors_editor_status.setTextColor_(NSColor.systemRedColor())
+            return
+
+        set_text_control_value(families_field, updated_json)
+        self._sync_model_colors_editor_color_controls(select_last_swatch=True)
+        self.refresh_model_colors_editor_preview()
 
     def _model_colors_from_editor(self) -> ModelColorSettings:
         band_field = getattr(self, "model_colors_editor_band_leds", None)
@@ -3688,7 +4254,9 @@ class StatusBarController(NSObject):
             preview.setProgram_(program)
             if preview.wasm_error:
                 raise ValueError(preview.wasm_error)
+            self._sync_model_colors_editor_color_controls(parsed)
         except Exception as exc:
+            self._sync_model_colors_editor_color_controls(None)
             preview.setProgram_("off")
             if status is not None:
                 status.setStringValue_(str(exc))
@@ -3726,6 +4294,10 @@ class StatusBarController(NSObject):
             self.set_settings_message(f"Could not save model colors: {exc}")
             return
 
+        deactivate_color_wells(
+            getattr(self, "model_colors_editor_fallback_color_well", None),
+            getattr(self, "model_colors_editor_family_color_well", None),
+        )
         if self.model_colors_editor_window is not None:
             self.model_colors_editor_window.orderOut_(None)
         if (
@@ -3848,6 +4420,7 @@ class StatusBarController(NSObject):
             self.set_settings_message(f"Could not add custom animation: {exc}")
             return
 
+        deactivate_color_wells(getattr(self, "agent_animation_editor_color_well", None))
         self.agent_animation_editor_window.orderOut_(None)
         if mode is not None:
             self.selected_agent_animation_profile_id = AGENT_ANIMATION_PROFILE_CUSTOM
@@ -5915,7 +6488,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
 def build_agent_animation_editor_window(target: StatusBarController) -> NSWindow:
     install_standard_edit_menu()
     width = 640
-    height = 400
+    height = 438
     style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
     window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
         ((0, 0), (width, height)),
@@ -5924,15 +6497,16 @@ def build_agent_animation_editor_window(target: StatusBarController) -> NSWindow
         False,
     )
     window.setTitle_("Custom Agent Animation")
+    window.setDelegate_(target)
     window.setReleasedWhenClosed_(False)
     window.center()
     content = window.contentView()
-    add_label(content, "Name", 20, 354, 70, 24)
+    add_label(content, "Name", 20, 392, 70, 24)
     target.agent_animation_editor_name = add_editable_field(
         content,
         "",
         90,
-        352,
+        390,
         530,
         24,
     )
@@ -5940,13 +6514,13 @@ def build_agent_animation_editor_window(target: StatusBarController) -> NSWindow
         content,
         "Enter a LEDS.LED program (maximum 512 bytes and 20 lines).",
         20,
-        316,
+        356,
         600,
-        24,
+        22,
     )
-    add_label(content, "Live Preview", 20, 274, 90, 24)
+    add_label(content, "Live Preview", 20, 318, 90, 24)
     target.agent_animation_editor_preview = VirtualLedView.alloc().initWithFrame_(
-        ((116, 272), (220, 28))
+        ((116, 316), (220, 28))
     )
     target.agent_animation_editor_preview.setCompactPreview_(True)
     content.addSubview_(target.agent_animation_editor_preview)
@@ -5954,12 +6528,56 @@ def build_agent_animation_editor_window(target: StatusBarController) -> NSWindow
         content,
         "Updates as you type",
         350,
-        274,
+        318,
         270,
         24,
     )
     target.agent_animation_editor_preview_status.setTextColor_(
         NSColor.secondaryLabelColor()
+    )
+    add_label(content, "Color", 20, 276, 90, 22)
+    target.agent_animation_editor_color_target = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+        ((116, 274), (176, 26)),
+        False,
+    )
+    target.agent_animation_editor_color_target.setTarget_(target)
+    target.agent_animation_editor_color_target.setAction_(
+        "selectAgentAnimationEditorColorTarget:"
+    )
+    content.addSubview_(target.agent_animation_editor_color_target)
+    target.agent_animation_editor_color_well = add_color_well(
+        content,
+        302,
+        275,
+        44,
+        24,
+        target,
+        "pickAgentAnimationEditorColor:",
+        hex_color="#9000FF",
+        tooltip="Open macOS Color Picker for the selected animation color",
+    )
+    add_label(content, "Hex", 356, 276, 32, 22)
+    target.agent_animation_editor_color_hex = add_editable_field(
+        content,
+        "#9000FF",
+        392,
+        275,
+        86,
+        24,
+    )
+    target.agent_animation_editor_color_hex.setDelegate_(target)
+    target.agent_animation_editor_color_hex.setTarget_(target)
+    target.agent_animation_editor_color_hex.setAction_("applyAgentAnimationEditorHex:")
+    target.agent_animation_editor_color_hex.cell().setSendsActionOnEndEditing_(True)
+    target.agent_animation_editor_color_insert = add_button(
+        content,
+        "Insert",
+        488,
+        273,
+        72,
+        28,
+        target,
+        "insertAgentAnimationEditorColor:",
     )
     target.agent_animation_editor_program = add_text_view(
         content,
@@ -6006,7 +6624,7 @@ def build_agent_animation_editor_window(target: StatusBarController) -> NSWindow
 def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     install_standard_edit_menu()
     width = 660
-    height = 626
+    height = 662
     style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
     window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
         ((0, 0), (width, height)),
@@ -6024,17 +6642,17 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         "Use model colors while working",
         20,
-        584,
+        620,
         230,
         24,
         target,
         "refreshModelColorsEditorPreview:",
     )
-    add_label(content, "Color saturation", 270, 585, 104, 22)
+    add_label(content, "Color saturation", 270, 621, 104, 22)
     target.model_colors_editor_saturation_slider = add_saturation_slider(
         content,
         378,
-        585,
+        621,
         190,
         target,
         "setModelColorsEditorSaturation:",
@@ -6044,16 +6662,16 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         f"{target_settings.model_colors.saturation_percent}%",
         576,
-        585,
+        621,
         50,
         22,
     )
-    add_label(content, "Speed", 20, 549, 42, 22)
+    add_label(content, "Speed", 20, 585, 42, 22)
     target.model_colors_editor_cycle_seconds = add_editable_field(
         content,
         "",
         64,
-        548,
+        584,
         44,
         24,
     )
@@ -6063,18 +6681,18 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     target.model_colors_editor_cycle_stepper = add_cycle_stepper(
         content,
         110,
-        548,
+        584,
         target,
         "stepModelColorsEditorCycle:",
         target_settings.model_colors.cycle_seconds,
     )
-    add_label(content, "s / 8 LEDs (0.5–30)", 133, 549, 120, 22)
-    add_label(content, "Band", 256, 549, 34, 22)
+    add_label(content, "s / 8 LEDs (0.5–30)", 133, 585, 120, 22)
+    add_label(content, "Band", 256, 585, 34, 22)
     target.model_colors_editor_band_leds = add_editable_field(
         content,
         "",
         292,
-        548,
+        584,
         34,
         24,
     )
@@ -6084,18 +6702,18 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     target.model_colors_editor_band_stepper = add_band_stepper(
         content,
         328,
-        548,
+        584,
         target,
         "stepModelColorsEditorBandLeds:",
         target_settings.model_colors.band_leds,
     )
-    add_label(content, "LEDs (1–8)", 351, 549, 68, 22)
-    add_label(content, "Blank gap", 426, 549, 64, 22)
+    add_label(content, "LEDs (1–8)", 351, 585, 72, 22)
+    add_label(content, "Blank gap", 426, 585, 64, 22)
     target.model_colors_editor_blank_leds = add_editable_field(
         content,
         "",
         492,
-        548,
+        584,
         36,
         24,
     )
@@ -6105,35 +6723,50 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
     target.model_colors_editor_blank_stepper = add_blank_stepper(
         content,
         530,
-        548,
+        584,
         target,
         "stepModelColorsEditorBlankLeds:",
         target_settings.model_colors.blank_leds,
     )
-    add_label(content, "LEDs (0–24)", 553, 549, 86, 22)
-    add_label(content, "Fallback colors", 20, 513, 110, 22)
+    add_label(content, "LEDs (0–24)", 553, 585, 86, 22)
+    add_label(content, "Fallback colors", 20, 549, 110, 22)
     target.model_colors_editor_fallback = add_editable_field(
         content,
         "",
         136,
-        512,
+        548,
         240,
         24,
     )
     target.model_colors_editor_fallback.setDelegate_(target)
     target.model_colors_editor_fallback.setTarget_(target)
     target.model_colors_editor_fallback.setAction_("refreshModelColorsEditorPreview:")
+    target.model_colors_editor_fallback_color_well = add_color_well(
+        content,
+        386,
+        548,
+        44,
+        24,
+        target,
+        "pickModelColorsFallbackColor:",
+        hex_color=(
+            target_settings.model_colors.fallback[0]
+            if target_settings.model_colors.fallback
+            else "#00E5FF"
+        ),
+        tooltip="Open macOS Color Picker for the fallback color",
+    )
     target.model_colors_editor_band_help = add_wrapping_label(
         content,
         MODEL_BAND_HELP_TEXT,
         20,
-        440,
+        476,
         620,
         64,
     )
-    add_label(content, "Live Preview", 20, 404, 100, 24)
+    add_label(content, "Live Preview", 20, 440, 100, 24)
     target.model_colors_editor_preview = VirtualLedView.alloc().initWithFrame_(
-        ((136, 402), (220, 28))
+        ((136, 438), (220, 28))
     )
     target.model_colors_editor_preview.setCompactPreview_(True)
     content.addSubview_(target.model_colors_editor_preview)
@@ -6141,24 +6774,24 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         "Shows active model sequence",
         368,
-        404,
+        440,
         272,
         22,
     )
     target.model_colors_editor_status.setTextColor_(NSColor.secondaryLabelColor())
-    add_label(content, "Preview on lights", 20, 365, 112, 22)
+    add_label(content, "Preview on lights", 20, 401, 112, 22)
     target.model_colors_editor_preview_primary = add_model_preview_popup(
         content,
         136,
-        363,
+        399,
         150,
         target,
     )
-    add_label(content, "+", 290, 365, 14, 22)
+    add_label(content, "+", 290, 401, 14, 22)
     target.model_colors_editor_preview_secondary = add_model_preview_popup(
         content,
         306,
-        363,
+        399,
         150,
         target,
     )
@@ -6171,7 +6804,7 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         "Preview",
         466,
-        362,
+        398,
         84,
         28,
         target,
@@ -6181,7 +6814,7 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         "Stop",
         556,
-        362,
+        398,
         84,
         28,
         target,
@@ -6194,7 +6827,7 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         MODEL_PREVIEW_IDLE_TEXT,
         136,
-        330,
+        366,
         504,
         26,
     )
@@ -6202,9 +6835,61 @@ def build_model_colors_editor_window(target: StatusBarController) -> NSWindow:
         content,
         "Model families JSON (order sets sequence when multiple models work):",
         20,
-        296,
+        334,
         620,
         22,
+    )
+    add_label(content, "Family color", 20, 298, 84, 22)
+    target.model_colors_editor_family_select = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+        ((108, 296), (152, 26)),
+        False,
+    )
+    target.model_colors_editor_family_select.setTarget_(target)
+    target.model_colors_editor_family_select.setAction_(
+        "selectModelColorsEditorFamily:"
+    )
+    content.addSubview_(target.model_colors_editor_family_select)
+    target.model_colors_editor_swatch_select = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+        ((266, 296), (154, 26)),
+        False,
+    )
+    target.model_colors_editor_swatch_select.setTarget_(target)
+    target.model_colors_editor_swatch_select.setAction_(
+        "selectModelColorsEditorSwatch:"
+    )
+    content.addSubview_(target.model_colors_editor_swatch_select)
+    target.model_colors_editor_family_color_well = add_color_well(
+        content,
+        426,
+        297,
+        44,
+        24,
+        target,
+        "pickModelColorsFamilyColor:",
+        hex_color="#FFFFFF",
+        tooltip="Open macOS Color Picker for the selected model family palette color",
+    )
+    target.model_colors_editor_family_color_hex = add_editable_field(
+        content,
+        "#FFFFFF",
+        476,
+        297,
+        78,
+        24,
+    )
+    target.model_colors_editor_family_color_hex.setDelegate_(target)
+    target.model_colors_editor_family_color_hex.setTarget_(target)
+    target.model_colors_editor_family_color_hex.setAction_("applyModelColorsFamilyHex:")
+    target.model_colors_editor_family_color_hex.cell().setSendsActionOnEndEditing_(True)
+    target.model_colors_editor_family_add_color = add_button(
+        content,
+        "+ Color",
+        560,
+        295,
+        80,
+        28,
+        target,
+        "addModelColorsFamilyColor:",
     )
     target.model_colors_editor_families = add_text_view(
         content,
@@ -6422,6 +7107,88 @@ def _is_continuous_slider_drag() -> bool:
     return event is not None and event.type() == NSEventTypeLeftMouseDragged
 
 
+def nscolor_from_hex(hex_color: str | None):
+    normalized = normalize_hex_input(hex_color)
+    if normalized is None:
+        return None
+    red, green, blue = hex_to_rgb(normalized)
+    return NSColor.colorWithSRGBRed_green_blue_alpha_(
+        red / 255.0,
+        green / 255.0,
+        blue / 255.0,
+        1.0,
+    )
+
+
+def hex_from_nscolor(color) -> str | None:
+    if color is None:
+        return None
+    try:
+        srgb = color.colorUsingColorSpace_(NSColorSpace.sRGBColorSpace())
+    except Exception:
+        srgb = None
+    target = srgb if srgb is not None else color
+    try:
+        red = float(target.redComponent()) * 255.0
+        green = float(target.greenComponent()) * 255.0
+        blue = float(target.blueComponent()) * 255.0
+    except Exception:
+        return None
+    return rgb_to_hex(red, green, blue)
+
+
+def configure_shared_color_panel() -> None:
+    try:
+        panel = NSColorPanel.sharedColorPanel()
+        if panel is not None:
+            panel.setShowsAlpha_(False)
+    except Exception:
+        pass
+
+
+def deactivate_color_wells(*wells) -> None:
+    for well in wells:
+        if well is not None:
+            try:
+                well.deactivate()
+            except Exception:
+                pass
+
+
+def _update_color_well_if_needed(well, hex_color: str | None) -> None:
+    if well is None or hex_color is None:
+        return
+    if hex_from_nscolor(well.color()) == hex_color:
+        return
+    color = nscolor_from_hex(hex_color)
+    if color is not None:
+        well.setColor_(color)
+
+
+def add_color_well(
+    parent,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    target: StatusBarController,
+    selector: str,
+    *,
+    hex_color: str = "#9000FF",
+    tooltip: str = "Open macOS Color Picker",
+):
+    well = NSColorWell.alloc().initWithFrame_(((x, y), (width, height)))
+    color = nscolor_from_hex(hex_color)
+    if color is not None:
+        well.setColor_(color)
+    if hasattr(well, "setToolTip_"):
+        well.setToolTip_(tooltip)
+    well.setTarget_(target)
+    well.setAction_(selector)
+    parent.addSubview_(well)
+    return well
+
+
 def add_saturation_slider(
     parent,
     x: int,
@@ -6606,6 +7373,7 @@ def agent_animation_label(settings: AgentMonitorSettings, animation_id: str) -> 
         AGENT_ANIMATION_PURPLE_ATTENTION: "Purple Attention",
         AGENT_ANIMATION_PURPLE_COMPLETE: "Purple Complete",
         AGENT_ANIMATION_PURPLE_LID_OPEN: "Purple Lid Open",
+        AGENT_ANIMATION_PURPLE_LID_CLOSED: "Purple Lid Closed",
         AGENT_ANIMATION_NEON_IDLE: "Neon Idle",
         AGENT_ANIMATION_NEON_ROLL: "Neon Roll",
         AGENT_ANIMATION_NEON_ATTENTION: "Neon Attention",

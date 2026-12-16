@@ -69,6 +69,7 @@ AGENT_ANIMATION_PURPLE_TIDE = "purple-tide"
 AGENT_ANIMATION_PURPLE_ATTENTION = "purple-attention"
 AGENT_ANIMATION_PURPLE_COMPLETE = "purple-complete"
 AGENT_ANIMATION_PURPLE_LID_OPEN = "purple-lid-open"
+AGENT_ANIMATION_PURPLE_LID_CLOSED = "purple-lid-closed"
 AGENT_ANIMATION_NEON_IDLE = "neon-idle"
 AGENT_ANIMATION_NEON_ROLL = "neon-roll"
 AGENT_ANIMATION_NEON_ATTENTION = "neon-attention"
@@ -83,6 +84,7 @@ AGENT_ANIMATION_CUSTOM_PREFIX = "custom:"
 AGENT_ANIMATION_PROFILE_PREFIX = "profile:"
 AGENT_ANIMATION_PROFILE_FORMAT = "sidepulse-animation-profile"
 AGENT_ANIMATION_PROFILE_VERSION = 1
+AGENT_ANIMATIONS_SCHEMA_VERSION = 2
 AGENT_ANIMATION_PROFILE_CYAN = "profile:cyan"
 AGENT_ANIMATION_PROFILE_EMBER = "profile:ember"
 AGENT_ANIMATION_PROFILE_NEON = "profile:neon"
@@ -115,6 +117,7 @@ AGENT_ANIMATION_BUILT_INS = (
     AGENT_ANIMATION_PURPLE_ATTENTION,
     AGENT_ANIMATION_PURPLE_COMPLETE,
     AGENT_ANIMATION_PURPLE_LID_OPEN,
+    AGENT_ANIMATION_PURPLE_LID_CLOSED,
     AGENT_ANIMATION_NEON_IDLE,
     AGENT_ANIMATION_NEON_ROLL,
     AGENT_ANIMATION_NEON_ATTENTION,
@@ -310,7 +313,7 @@ def builtin_agent_animation_profiles() -> dict[str, AgentAnimationProfile]:
         AgentMode.COMPLETED.value: AGENT_ANIMATION_PURPLE_COMPLETE,
         AgentMode.UNKNOWN.value: AGENT_ANIMATION_PURPLE_IDLE,
         ANIMATION_STATE_LID_OPEN: AGENT_ANIMATION_PURPLE_LID_OPEN,
-        ANIMATION_STATE_LID_CLOSED: AGENT_ANIMATION_LID_CLOSED,
+        ANIMATION_STATE_LID_CLOSED: AGENT_ANIMATION_PURPLE_LID_CLOSED,
     }
     neon = {
         AgentMode.IDLE_READY.value: AGENT_ANIMATION_NEON_IDLE,
@@ -330,6 +333,20 @@ def builtin_agent_animation_profiles() -> dict[str, AgentAnimationProfile]:
         AGENT_ANIMATION_PROFILE_NEON: AgentAnimationProfile("Neon", neon),
         AGENT_ANIMATION_PROFILE_PURPLE: AgentAnimationProfile("Purple", purple),
     }
+
+
+_LEGACY_PURPLE_PROFILE_ANIMATIONS = {
+    AgentMode.IDLE_READY.value: AGENT_ANIMATION_PURPLE_IDLE,
+    AgentMode.WORKING.value: AGENT_ANIMATION_PURPLE_TIDE,
+    AgentMode.TOOL_RUNNING.value: AGENT_ANIMATION_PURPLE_TIDE,
+    AgentMode.WAITING_FOR_INPUT.value: AGENT_ANIMATION_PURPLE_ATTENTION,
+    AgentMode.LONG_TASK_PROGRESS.value: AGENT_ANIMATION_PURPLE_TIDE,
+    AgentMode.BLOCKED_ERROR.value: AGENT_ANIMATION_PURPLE_ATTENTION,
+    AgentMode.COMPLETED.value: AGENT_ANIMATION_PURPLE_COMPLETE,
+    AgentMode.UNKNOWN.value: AGENT_ANIMATION_PURPLE_IDLE,
+    ANIMATION_STATE_LID_OPEN: AGENT_ANIMATION_PURPLE_LID_OPEN,
+    ANIMATION_STATE_LID_CLOSED: AGENT_ANIMATION_LID_CLOSED,
+}
 
 
 @dataclass(frozen=True)
@@ -565,6 +582,7 @@ class AgentMonitorSettings:
     battery_full_charge_watts: float | None = None
     battery_show_on_power_change: bool = True
     agent_animations: dict[str, AgentAnimationSetting] = field(default_factory=dict)
+    agent_animations_version: int = AGENT_ANIMATIONS_SCHEMA_VERSION
     custom_agent_animations: dict[str, CustomAgentAnimation] = field(default_factory=dict)
     agent_animation_profiles: dict[str, AgentAnimationProfile] = field(
         default_factory=builtin_agent_animation_profiles
@@ -1163,6 +1181,7 @@ class AgentMonitorSettings:
                 mode: setting.to_dict()
                 for mode, setting in sorted(self.agent_animations.items())
             },
+            "agent_animations_version": self.agent_animations_version,
             "custom_agent_animations": {
                 animation_id: animation.to_dict()
                 for animation_id, animation in sorted(
@@ -1260,9 +1279,18 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
         data.get("custom_agent_animations"),
         animation_dir=target.parent / "animations",
     )
+    raw_anim_version = data.get("agent_animations_version")
+    anim_version = (
+        raw_anim_version
+        if type(raw_anim_version) is int and raw_anim_version >= 1
+        else 1
+    )
     agent_animations, custom_agent_animations = _agent_animation_settings(
         data.get("agent_animations"),
         custom_agent_animations,
+        migrate_legacy_purple_lid_closed=(
+            anim_version < AGENT_ANIMATIONS_SCHEMA_VERSION
+        ),
     )
     saved_agent_animation_profiles = _agent_animation_profile_settings(
         data.get("agent_animation_profiles"),
@@ -1322,6 +1350,7 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
             DEFAULT_POWER_CHANGE_PREVIEW_SECONDS,
         ),
         agent_animations=agent_animations,
+        agent_animations_version=AGENT_ANIMATIONS_SCHEMA_VERSION,
         custom_agent_animations=custom_agent_animations,
         agent_animation_profiles=agent_animation_profiles,
         session_open_preferences=session_open_preferences,
@@ -1602,6 +1631,8 @@ def _custom_agent_animation_settings(
 def _agent_animation_settings(
     value: object,
     custom_animations: dict[str, CustomAgentAnimation],
+    *,
+    migrate_legacy_purple_lid_closed: bool = False,
 ) -> tuple[dict[str, AgentAnimationSetting], dict[str, CustomAgentAnimation]]:
     if not isinstance(value, dict):
         return {}, custom_animations
@@ -1633,6 +1664,19 @@ def _agent_animation_settings(
     if working_selection is not None:
         for mode in AGENT_ANIMATION_WORKING_MODES:
             result[mode] = working_selection
+    if migrate_legacy_purple_lid_closed and result:
+        effective = {
+            mode: (
+                result[mode].style
+                if mode in result
+                else default_agent_animation_id(mode)
+            )
+            for mode in ANIMATION_STATES
+        }
+        if effective == _LEGACY_PURPLE_PROFILE_ANIMATIONS:
+            result[ANIMATION_STATE_LID_CLOSED] = AgentAnimationSetting(
+                style=AGENT_ANIMATION_PURPLE_LID_CLOSED
+            )
     return result, custom
 
 
